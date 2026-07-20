@@ -7,9 +7,12 @@ __pycache__/
 logs/
 data/
 outputs/
+output/
 *.log
 *.bak
 *.before-*
+agent/*_20*.py
+core/*_20*.py
 config/strategy_20*.yaml
 /test_*.py
 /backtest*.py
