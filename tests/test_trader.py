@@ -61,11 +61,19 @@ class FakeIB:
 
 
 class FakeSignals:
+    entry_window_open = True
+
     def get_watched_symbols(self):
         return ["AAPL"]
 
     def is_market_hours(self):
         return True
+
+    def is_entry_window(self, **kwargs):
+        return self.entry_window_open
+
+    def et_now(self):
+        return datetime.now()
 
     def _get_bars(self, symbol, count):
         return []
@@ -83,6 +91,34 @@ class TraderTests(unittest.TestCase):
         self.assertIn("余额", result)
         self.assertTrue(self.trader.paused)
         self.assertEqual(self.ib.orders, [])
+
+    def test_new_entry_is_blocked_after_cutoff(self):
+        self.trader.signals.entry_window_open = False
+        self.trader.paused = False
+        result = self.trader.execute_signal("AAPL", "long")
+        self.assertIn("开仓窗口", result)
+        self.assertEqual(self.ib.orders, [])
+
+    def test_force_exit_is_idempotent_while_order_is_pending(self):
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+        self.trader.open_trades["AAPL"] = pos
+        self.assertEqual(self.trader.force_exit_all(), 1)
+        self.assertEqual(pos.state, "PENDING_EXIT")
+        self.assertEqual(self.trader.force_exit_all(), 0)
+        self.assertEqual(len(self.ib.orders), 1)
+
+    def test_cancelled_exit_becomes_retryable_and_pauses_entries(self):
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+        self.trader.open_trades["AAPL"] = pos
+        self.trader.force_exit_all()
+        exit_id = pos.exit_order_id
+        trade = FakeTrade(SimpleNamespace(orderId=exit_id), status="Cancelled")
+        self.trader._on_order_status(trade)
+        self.assertEqual(pos.state, "ACTIVE")
+        self.assertEqual(pos.exit_order_id, 0)
+        self.assertTrue(self.trader.paused)
+        self.assertEqual(self.trader.force_exit_all(), 1)
+        self.assertEqual(len(self.ib.orders), 2)
 
     def test_balance_uses_synchronized_account_cache(self):
         self.ib.accountValues = lambda account: [

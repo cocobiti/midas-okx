@@ -54,6 +54,7 @@ class Position:
     protection_alerted: bool = False
     entry_commission: float = 0.0
     entry_commission_complete: bool = False
+    exit_order_id: int = 0
 
 
 @dataclass
@@ -115,7 +116,17 @@ class DayTrader:
         self.rth_only = bool(config.get("data", {}).get("rth_only", True))
         self.max_quote_age_seconds = float(execution_conf.get("max_quote_age_seconds", 15))
         self.max_spread_pct = float(execution_conf.get("max_spread_pct", 0.003))
-        self.force_exit_time = dtime(15, 50)
+        schedule_conf = config.get("schedule", {})
+        try:
+            entry_hour, entry_minute = map(
+                int, str(schedule_conf.get("entry_start", "9:35")).split(":", 1)
+            )
+            self.entry_start = dtime(entry_hour, entry_minute)
+        except (TypeError, ValueError):
+            self.entry_start = dtime(9, 35)
+        self.force_exit_minutes_before_close = max(
+            1, int(schedule_conf.get("force_exit_minutes_before_close", 10))
+        )
 
         # 状态
         self.paused = True
@@ -224,6 +235,15 @@ class DayTrader:
                     else:
                         logger.info(f"入场订单 {trade.order.orderId} 被取消 ({symbol})，从活跃持仓移除")
                         del self.open_trades[symbol]
+                elif pos.state == "PENDING_EXIT" and trade.order.orderId == pos.exit_order_id:
+                    pos.state = "ACTIVE"
+                    pos.exit_order_id = 0
+                    self.paused = True
+                    logger.critical("平仓订单 %s %s: %s，将由尾盘任务重试", symbol, trade.order.orderId, status)
+                    self._notify(
+                        f"🚨 [平仓失败]\n{symbol} 平仓订单状态：{status}\n"
+                        "已暂停新开仓；若仍在交易时段，尾盘任务将在下一分钟重试。"
+                    )
                 else:
                     logger.info(f"订单 {trade.order.orderId} 状态: {status} ({symbol})")
                     if status == "Inactive" and pos.state == "ACTIVE":
@@ -442,6 +462,12 @@ class DayTrader:
             return "交易参数无效"
         if self.rth_only and not self.signals.is_market_hours():
             return "仅允许美股常规交易时段下单"
+        if self.rth_only and hasattr(self.signals, "is_entry_window"):
+            if not self.signals.is_entry_window(
+                start=self.entry_start,
+                minutes_before_close=self.force_exit_minutes_before_close,
+            ):
+                return "当前已超出策略开仓窗口，禁止新开仓"
 
         # 防止同一品种重复开仓
         if symbol in self.open_trades:
@@ -642,26 +668,36 @@ class DayTrader:
         self._cancel_bracket_legs(pos)
 
         # 发送平仓订单
-        self.ib.placeOrder(contract, order)
+        exit_trade = self.ib.placeOrder(contract, order)
+        pos.exit_order_id = int(
+            getattr(getattr(exit_trade, "order", None), "orderId", 0)
+            or getattr(order, "orderId", 0)
+            or 0
+        )
         pos.state = "PENDING_EXIT"
         logger.info(f"已发出平仓请求 {pos.symbol} {pos.direction} | {reason}，等待成交...")
         return f"已发出平仓请求 {pos.symbol} {pos.direction} | {reason}，等待 IB 成交确认"
 
     def force_exit_all(self):
         """尾盘强平"""
-        count = len(self.open_trades)
-        for pos in list(self.open_trades.values()):
-            self.exit_trade(pos, reason="尾盘强平 15:50")
+        positions = [
+            pos for pos in self.open_trades.values()
+            if pos.state != "PENDING_EXIT"
+        ]
+        count = len(positions)
+        for pos in positions:
+            self.exit_trade(pos, reason="按交易所当日收盘时间执行尾盘强平")
         if count:
             self._notify(
                 f"⚠️ [尾盘强平]\n"
                 f"━━━━━━━━━━━━━━\n"
-                f"执行时间：15:50\n"
+                f"执行时间：{self.signals.et_now().strftime('%H:%M')} ET\n"
                 f"平仓笔数：{count} 笔\n"
                 f"日内累计：{self.daily_pnl:+.2f}\n"
                 f"━━━━━━━━━━━━━━\n"
                 f"机器人状态：今日交易结束 🏁"
             )
+        return count
 
     # ─── 工具方法 ───
     @staticmethod

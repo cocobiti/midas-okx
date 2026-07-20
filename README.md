@@ -38,6 +38,16 @@ systemctl status ibgateway midas midas-healthcheck.timer
 journalctl -u midas-healthcheck.service -n 50 --no-pager
 ```
 
+## 美股定时任务
+
+`config/strategy.yaml` 的 `schedule.timezone` 固定为 `America/New_York`，每个
+`CronTrigger` 也会显式绑定该时区，因此会自动跟随美国夏令时/冬令时变化，不依赖
+服务器本地时区。早盘卡片、Bias、盘后复盘和周度任务的时间均从该配置读取。
+
+策略仅在 NYSE 实际交易日的开仓窗口内建立新仓。交易日和当日收盘时间来自交易所
+日历；正常交易日收盘前 10 分钟退出，13:00 ET 提前收盘日则自动改为 12:50 ET。
+尾盘退出是独立任务，重复检查不会对已经等待成交的持仓重复提交平仓单。
+
 ## 测试
 
 普通测试不会向 IBKR 发单：

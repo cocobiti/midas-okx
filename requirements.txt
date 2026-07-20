@@ -26,6 +26,7 @@ chromadb>=0.4.0
 
 # 回测（可选）
 pandas>=2.0.0
+pandas-market-calendars>=5.0.0
 
 # 工具
 httpx>=0.24.0

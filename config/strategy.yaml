@@ -49,7 +49,6 @@ risk:
   max_position_pct: 0.01        # 单笔最大名义仓位占账户净值 1%（不是止损风险）
   max_daily_loss_pct: 0.03      # 日内最大亏损 3%
   max_concurrent_positions: 3   # 最多同时持仓 3 笔
-  force_exit_time: "15:50"      # 尾盘强平时间（美东）
   stop_loss_pct: 0.005          # 止损 -0.5%
   take_profit_pct: 0.010        # 止盈 +1.0%
 
@@ -75,8 +74,13 @@ experience:
 
 # ─── 定时任务（美东时间） ───
 schedule:
-  premarket_analysis: "9:00"    # 盘前 bias 分析
+  timezone: "America/New_York"  # 所有 CronTrigger 显式使用此美东时区
+  morning_card: "8:15"          # 早盘确认卡片
+  premarket_analysis: "9:00"    # 盘前 bias 分析（保留给展示/兼容）
+  dynamic_bias_hours: [9, 11, 13, 15]
+  entry_start: "9:35"           # 策略允许新开仓的起始时间
   intraday_scan: 5              # 盘中扫描间隔（分钟）
+  force_exit_minutes_before_close: 10  # 正常/提前收盘均提前 10 分钟平仓
   daily_review: "16:30"         # 盘后复盘
   weekly_weights: "sat 12:00"   # 周度权重调整
 

@@ -49,7 +49,6 @@ risk:
   max_daily_loss_usd: 100
   max_daily_order_count: 5
   max_concurrent_positions: 1
-  force_exit_time: "15:50"
   stop_loss_pct: 0.005
   take_profit_pct: 0.010
 
@@ -71,8 +70,13 @@ experience:
   similar_top_k: 5
 
 schedule:
+  timezone: "America/New_York"
+  morning_card: "8:15"
   premarket_analysis: "9:00"
+  dynamic_bias_hours: [9, 11, 13, 15]
+  entry_start: "9:35"
   intraday_scan: 5
+  force_exit_minutes_before_close: 10
   daily_review: "16:30"
   weekly_weights: "sat 12:00"
 

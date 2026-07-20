@@ -29,7 +29,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 # Python 3.14: eventkit 需要在模块导入时有 event loop
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
@@ -47,6 +46,7 @@ from agent.tools import tools
 from agent.soul import AGENT_SOUL
 
 # ─── 日志 ───
+Path("logs").mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -385,7 +385,11 @@ async def job_intraday_scan():
     """盘中信号扫描"""
     if not state.prepared:
         return
-    if not SignalEngine.is_market_hours():
+    schedule_conf = CONFIG.get("schedule", {})
+    if not SignalEngine.is_entry_window(
+        start=_parse_hhmm(schedule_conf.get("entry_start", "9:35"), dtime(9, 35)),
+        minutes_before_close=int(schedule_conf.get("force_exit_minutes_before_close", 10)),
+    ):
         return
 
     for sym in CONFIG["symbols"]:
@@ -437,11 +441,19 @@ async def job_intraday_scan():
     # 风控检查
     state.trader.check_daily_stop()
 
-    # 尾盘强平（使用美东时间判断）
-    et_now = SignalEngine.et_now()
-    if et_now.time() >= dtime(15, 50) and state.trader.open_trades:
-        logger.warning("尾盘强平")
-        state.trader.force_exit_all()
+
+
+async def job_force_exit():
+    """在 NYSE 当日收盘前按配置提前平仓；提前收盘日会自动前移。"""
+    if not state.prepared or not state.trader:
+        return
+    minutes_before_close = int(
+        CONFIG.get("schedule", {}).get("force_exit_minutes_before_close", 10)
+    )
+    if SignalEngine.is_force_exit_due(minutes_before_close=minutes_before_close):
+        count = state.trader.force_exit_all()
+        if count:
+            logger.warning("尾盘强平已触发：%s 笔持仓", count)
 
 
 async def job_daily_review():
@@ -670,31 +682,107 @@ async def start_tg_bot():
 
 
 # ─── Scheduler 配置 ───
-def setup_scheduler():
-    sched = AsyncIOScheduler(timezone="America/New_York")
+SCHEDULER_TIMEZONE = "America/New_York"
+
+
+def _parse_hhmm(value, default: dtime) -> dtime:
+    """Parse a YAML H:MM value without silently accepting invalid schedules."""
+    try:
+        hour_text, minute_text = str(value).strip().split(":", 1)
+        return dtime(int(hour_text), int(minute_text))
+    except (TypeError, ValueError):
+        logger.warning("无效的定时时间 %r，使用默认值 %s", value, default.strftime("%H:%M"))
+        return default
+
+
+def _parse_weekly(value) -> tuple[str, dtime]:
+    try:
+        weekday, clock = str(value).strip().split(None, 1)
+        weekday = weekday.lower()
+        if weekday not in {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}:
+            raise ValueError("invalid weekday")
+        return weekday, _parse_hhmm(clock, dtime(12, 0))
+    except (TypeError, ValueError):
+        logger.warning("无效的周任务时间 %r，使用默认值 sat 12:00", value)
+        return "sat", dtime(12, 0)
+
+
+def setup_scheduler(config=None):
+    config = config or CONFIG
+    schedule_conf = config.get("schedule", {})
+    scheduler_timezone = schedule_conf.get("timezone", SCHEDULER_TIMEZONE)
+    if scheduler_timezone != SCHEDULER_TIMEZONE:
+        raise ValueError(
+            f"Midas 美股任务时区必须为 {SCHEDULER_TIMEZONE}，当前为 {scheduler_timezone}"
+        )
+    sched = AsyncIOScheduler(timezone=scheduler_timezone)
+
+    premarket_time = _parse_hhmm(
+        schedule_conf.get("premarket_analysis", "9:00"), dtime(9, 0)
+    )
+    default_bias_hours = list(range(premarket_time.hour, 16, 2))
+    bias_hours = schedule_conf.get("dynamic_bias_hours", default_bias_hours)
+    if isinstance(bias_hours, str):
+        bias_hours = [part.strip() for part in bias_hours.split(",") if part.strip()]
+    bias_hours = ",".join(str(int(hour)) for hour in bias_hours)
+    scan_minutes = max(1, min(30, int(schedule_conf.get("intraday_scan", 5))))
+    morning_time = _parse_hhmm(schedule_conf.get("morning_card", "8:15"), dtime(8, 15))
+    review_time = _parse_hhmm(schedule_conf.get("daily_review", "16:30"), dtime(16, 30))
+    weekly_day, weekly_time = _parse_weekly(schedule_conf.get("weekly_weights", "sat 12:00"))
 
     # 动态 bias 分析 (每 2 小时)
     sched.add_job(
         job_dynamic_bias,
-        CronTrigger(hour="9,11,13,15", minute=0, day_of_week="mon-fri"),
+        CronTrigger(
+            hour=bias_hours,
+            minute=premarket_time.minute,
+            day_of_week="mon-fri",
+            timezone=scheduler_timezone,
+        ),
         id="dynamic_bias",
         name="动态Bias分析",
         replace_existing=True,
     )
 
-    # 盘中扫描 (9:35-15:50, 每5分钟)
+    # 每 N 分钟唤醒一次；job_intraday_scan 内部严格限制在 9:35 至尾盘退出前。
     sched.add_job(
         job_intraday_scan,
-        IntervalTrigger(minutes=5),
+        CronTrigger(
+            hour="9-15",
+            minute=f"*/{scan_minutes}",
+            day_of_week="mon-fri",
+            timezone=scheduler_timezone,
+        ),
         id="intraday_scan",
         name="盘中扫描",
         replace_existing=True,
     )
 
+    # 每分钟检查一次交易所实际收盘时间，以兼容 13:00 ET 提前收盘日。
+    sched.add_job(
+        job_force_exit,
+        CronTrigger(
+            hour="12-15",
+            minute="*",
+            day_of_week="mon-fri",
+            timezone=scheduler_timezone,
+        ),
+        id="force_exit",
+        name="尾盘强平检查",
+        replace_existing=True,
+        coalesce=True,
+        misfire_grace_time=600,
+    )
+
     # 盘后复盘 (16:30)
     sched.add_job(
         job_daily_review,
-        CronTrigger(hour=16, minute=30, day_of_week="mon-fri"),
+        CronTrigger(
+            hour=review_time.hour,
+            minute=review_time.minute,
+            day_of_week="mon-fri",
+            timezone=scheduler_timezone,
+        ),
         id="daily_review",
         name="盘后复盘",
         replace_existing=True,
@@ -703,7 +791,12 @@ def setup_scheduler():
     # 早盘互动卡片 (08:15)
     sched.add_job(
         job_morning_card,
-        CronTrigger(hour=8, minute=15, day_of_week="mon-fri"),
+        CronTrigger(
+            hour=morning_time.hour,
+            minute=morning_time.minute,
+            day_of_week="mon-fri",
+            timezone=scheduler_timezone,
+        ),
         id="morning_card",
         name="早盘卡片",
         replace_existing=True,
@@ -712,7 +805,12 @@ def setup_scheduler():
     # 周度调权 (周六 12:00)
     sched.add_job(
         job_weekly_weights,
-        CronTrigger(hour=12, minute=0, day_of_week="sat"),
+        CronTrigger(
+            hour=weekly_time.hour,
+            minute=weekly_time.minute,
+            day_of_week=weekly_day,
+            timezone=scheduler_timezone,
+        ),
         id="weekly_weights",
         name="周度调权",
         replace_existing=True,

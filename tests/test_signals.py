@@ -11,7 +11,7 @@ def make_bars(start: float, step: float, count: int = 140):
         price += step
         bars.append(
             BarData(
-                datetime(2026, 7, 17, 9, 30, tzinfo=ET),
+                ET.localize(datetime(2026, 7, 17, 9, 30)),
                 price - step,
                 price + abs(step) + 0.1,
                 price - abs(step) - 0.1,
@@ -46,8 +46,25 @@ class SignalTests(unittest.TestCase):
         self.assertLess(self.engine._trend_score(make_bars(200, -0.1)), 0.5)
 
     def test_weekend_and_holiday_are_closed(self):
-        self.assertFalse(SignalEngine.is_market_hours(datetime(2026, 7, 19, 11, 0, tzinfo=ET)))
-        self.assertFalse(SignalEngine.is_market_hours(datetime(2026, 12, 25, 11, 0, tzinfo=ET)))
+        self.assertFalse(SignalEngine.is_market_hours(ET.localize(datetime(2026, 7, 19, 11, 0))))
+        self.assertFalse(SignalEngine.is_market_hours(ET.localize(datetime(2026, 12, 25, 11, 0))))
+
+    def test_early_close_uses_exchange_calendar(self):
+        # NYSE closes at 13:00 ET on the Friday after Thanksgiving in 2026.
+        day = ET.localize(datetime(2026, 11, 27, 12, 0))
+        self.assertEqual(SignalEngine.market_session(day.date())[1], datetime.min.time().replace(hour=13))
+        self.assertTrue(SignalEngine.is_market_hours(day))
+        self.assertFalse(SignalEngine.is_market_hours(day.replace(hour=13)))
+
+    def test_entry_and_force_exit_windows_follow_actual_close(self):
+        regular = ET.localize(datetime(2026, 7, 20, 9, 35))
+        self.assertTrue(SignalEngine.is_entry_window(regular))
+        self.assertFalse(SignalEngine.is_entry_window(regular.replace(hour=15, minute=50)))
+        self.assertTrue(SignalEngine.is_force_exit_due(regular.replace(hour=15, minute=50)))
+
+        early = ET.localize(datetime(2026, 11, 27, 12, 50))
+        self.assertFalse(SignalEngine.is_entry_window(early))
+        self.assertTrue(SignalEngine.is_force_exit_due(early))
 
 
 if __name__ == "__main__":

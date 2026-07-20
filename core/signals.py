@@ -11,6 +11,7 @@ from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Dict, Optional, List, Tuple
 from dataclasses import dataclass
 import threading
+from functools import lru_cache
 
 import numpy as np
 import pytz
@@ -135,15 +136,83 @@ class SignalEngine:
         return datetime.now(timezone.utc).astimezone(ET)
 
     @staticmethod
+    @lru_cache(maxsize=512)
+    def market_session(day) -> Optional[Tuple[dtime, dtime]]:
+        """Return the authoritative NYSE regular session in ET, including early closes."""
+        try:
+            import pandas_market_calendars as mcal
+
+            schedule = mcal.get_calendar("NYSE").schedule(
+                start_date=day.isoformat(),
+                end_date=day.isoformat(),
+            )
+            if schedule.empty:
+                return None
+            row = schedule.iloc[0]
+            market_open = row["market_open"].to_pydatetime().astimezone(ET)
+            market_close = row["market_close"].to_pydatetime().astimezone(ET)
+            return (
+                market_open.time().replace(tzinfo=None),
+                market_close.time().replace(tzinfo=None),
+            )
+        except Exception as exc:
+            # Trading on a guessed calendar is unsafe, especially on early-close days.
+            import logging
+            logging.getLogger("midas").error("NYSE 交易日历不可用，按休市处理: %s", exc)
+            return None
+
+    @staticmethod
     def is_market_hours(now: Optional[datetime] = None) -> bool:
         dt = now or SignalEngine.et_now()
-        # 周末不交易 (0=周一, 6=周日)
-        if dt.weekday() >= 5:
+        if dt.tzinfo is None:
+            dt = ET.localize(dt)
+        else:
+            dt = dt.astimezone(ET)
+        session = SignalEngine.market_session(dt.date())
+        if not session:
             return False
-        if SignalEngine._is_us_market_holiday(dt.date()):
+        market_open, market_close = session
+        return market_open <= dt.time().replace(tzinfo=None) < market_close
+
+    @staticmethod
+    def is_entry_window(
+        now: Optional[datetime] = None,
+        start: dtime = dtime(9, 35),
+        minutes_before_close: int = 10,
+    ) -> bool:
+        """Allow new entries only after warm-up and before the day's forced-exit cutoff."""
+        dt = now or SignalEngine.et_now()
+        if dt.tzinfo is None:
+            dt = ET.localize(dt)
+        else:
+            dt = dt.astimezone(ET)
+        session = SignalEngine.market_session(dt.date())
+        if not session:
             return False
-        t = dt.time()
-        return dtime(9, 30) <= t <= dtime(16, 0)
+        market_open, market_close = session
+        entry_start = max(start, market_open)
+        close_dt = ET.localize(datetime.combine(dt.date(), market_close))
+        cutoff = close_dt - timedelta(minutes=max(1, minutes_before_close))
+        return entry_start <= dt.time().replace(tzinfo=None) and dt < cutoff
+
+    @staticmethod
+    def is_force_exit_due(
+        now: Optional[datetime] = None,
+        minutes_before_close: int = 10,
+    ) -> bool:
+        """Return true from the configured cutoff until the actual NYSE close."""
+        dt = now or SignalEngine.et_now()
+        if dt.tzinfo is None:
+            dt = ET.localize(dt)
+        else:
+            dt = dt.astimezone(ET)
+        session = SignalEngine.market_session(dt.date())
+        if not session:
+            return False
+        _, market_close = session
+        close_dt = ET.localize(datetime.combine(dt.date(), market_close))
+        cutoff = close_dt - timedelta(minutes=max(1, minutes_before_close))
+        return cutoff <= dt < close_dt
 
     @staticmethod
     def _is_us_market_holiday(day) -> bool:
