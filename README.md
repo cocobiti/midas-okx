@@ -48,10 +48,20 @@ journalctl -u midas-healthcheck.service -n 50 --no-pager
 日历；正常交易日收盘前 10 分钟退出，13:00 ET 提前收盘日则自动改为 12:50 ET。
 尾盘退出是独立任务，重复检查不会对已经等待成交的持仓重复提交平仓单。
 
-仓库的模拟盘配置默认请求 IB `type=3` 延迟行情；这能用于模拟盘验证，但不能证明账户
-具有 API 实时行情权限。只有在 IB API 对目标股票返回 `marketDataType=1`、有效双边报价
-且没有 10089 权限错误后，才应把模拟盘配置改为 `type=1`。实盘模式无论配置如何都会
-强制请求 `type=1`，并在每次下单前验证报价类型、时间和点差。
+仓库默认使用 Alpaca Basic 的免费 IEX 实时行情生成 5 分钟信号，并在提交 IBKR IOC
+限价单前验证双边报价、时间戳和点差。IBKR 仍是唯一的账户、持仓和下单通道，Alpaca
+密钥只需行情权限，不使用其 Paper Trading 下单接口。需要在 `/opt/midas/.env` 配置：
+
+```dotenv
+APCA_API_KEY_ID=...
+APCA_API_SECRET_KEY=...
+APCA_API_DATA_URL=https://data.alpaca.markets
+```
+
+IEX 只覆盖一个交易所，不是全市场 SIP/NBBO；成交量、K 线和买卖盘会与 IBKR/全市场
+数据存在差异。免费方案适合模拟盘验证和小额谨慎试运行，正式扩大仓位前应评估升级 SIP
+或 IBKR 全市场实时行情。若改回 `data.provider: yahoo`，它只能作为信号数据，实盘不会用
+Yahoo 报价兜底下单。
 
 ## 测试
 
@@ -82,7 +92,7 @@ IBKR_INTEGRATION=1 IBKR_PAPER_ORDER_TEST=1 python -m unittest tests.test_ibkr_in
 
 ## 实盘预备与切换
 
-仓库默认永远是模拟盘配置。`paper_only=false` 本身不能解锁实盘；程序还会同时校验实盘端口、配置账户、环境变量预期账户和固定人工确认字符串。实盘下单只接受 IBKR 实时、双边、未过期且点差合格的报价，不会使用 Yahoo 数据兜底。
+仓库默认永远是模拟盘配置。`paper_only=false` 本身不能解锁实盘；程序还会同时校验实盘端口、配置账户、环境变量预期账户和固定人工确认字符串。实盘下单只接受所配置行情源返回的有效双边、未过期且点差合格报价，不会使用 Yahoo 数据兜底。
 
 1. 复制 `config/strategy.live.example.yaml` 为 `config/strategy.live.yaml`，写入明确的 `U...` 实盘账户。该文件不会提交 Git，也不会被部署脚本覆盖。
 2. 首先以影子只读模式连接 1～2 个交易日：
@@ -96,9 +106,9 @@ EXPECTED_IBKR_ACCOUNT=Uxxxxxxx
 LIVE_TRADING_ACK=I_UNDERSTAND_LIVE_TRADING
 ```
 
-3. IBC 使用 `TradingMode=live`、`OverrideTwsApiPort=4001` 和 `ReadOnlyApi=yes`。确认余额、持仓、活动订单、实时行情和 Telegram 启动横幅均正确。
+3. IBC 使用 `TradingMode=live`、`OverrideTwsApiPort=4001` 和 `ReadOnlyApi=yes`。确认余额、持仓、活动订单、Alpaca IEX 行情时间戳和 Telegram 启动横幅均正确。
 4. 正式小额试运行时把 IBC `ReadOnlyApi` 与 `IBKR_READONLY` 都改为 `no/false`。实盘模板默认限制为单仓、单笔/总敞口 500 美元、每日最多 5 次开仓，并以 0.25% 或 100 美元中更严格者触发熔断。
-5. 每个交易日仍必须从白名单 Telegram 会话人工启动。行情不是实时、报价超过 15 秒、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
+5. 每个交易日仍必须从白名单 Telegram 会话人工启动。报价超过 15 秒、缺少双边报价、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
 
 成交后通过 IBKR `commissionReport` 归集开仓与平仓的实际佣金。Telegram 平仓通知、经验库、胜率和本地日内盈亏均使用净盈亏；若佣金报告超过 15 秒仍未到达，会明确标记并按已收到的金额暂时归档，账户级 IBKR Daily PnL 继续作为最终风控对账。回测默认按 IBKR Pro Tiered 的每股费率、每单最低 0.35 美元和第三方费用估算，避免小额订单被旧的固定 bps 模型低估成本。
 

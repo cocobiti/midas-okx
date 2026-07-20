@@ -54,6 +54,8 @@ risk:
 
 # ─── 数据 ───
 data:
+  provider: "alpaca"             # 免费实时 IEX 行情；IBKR 仍只负责账户与下单
+  alpaca_feed: "iex"             # IEX 是单一交易所，不等同于全市场 SIP/NBBO
   market_data_type: 3            # 模拟盘使用 IB 延迟行情；实盘代码始终强制 type=1
   warmup_bars: 50               # 预热所需最小 bar 数
   history_days: 30              # 多周期聚合所需历史天数

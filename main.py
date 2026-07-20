@@ -209,7 +209,7 @@ async def init_core():
     )
     CONFIG["account"] = connected_account
 
-    # 模拟盘允许延迟行情；实盘必须请求实时行情，单笔下单前还会再次验证。
+    # IB 行情请求类型独立于策略行情源；账户与订单始终由 IBKR 处理。
     state.ib.reqMarketDataType(MARKET_DATA_TYPE)
     logger.info(
         "运行模式=%s 账户=%s API端口=%s API只读=%s 行情类型=%s",
@@ -278,6 +278,7 @@ async def init_core():
         CONFIG,
         require_fresh_bars=RUNTIME.is_live,
     )
+    logger.info("策略行情源=%s", state.signals.market_data_label)
     state.trader = DayTrader(
         state.ib,
         CONFIG["account"],
@@ -316,7 +317,7 @@ async def init_core():
         logger.warning(f"交易组件预热超时或失败 (周末正常): {e}")
         preheated = False
     logger.info(
-        "数据预热完成: %s（IB 行情就绪 %s/%s）",
+        "数据预热完成: %s（执行报价就绪 %s/%s）",
         preheated,
         state.trader._preheat_data_count,
         len(CONFIG["symbols"]),
@@ -940,7 +941,8 @@ async def main():
                 f"运行模式：{mode_name}（{access_name}）\n"
                 f"账户：{masked_account(CONFIG.get('account', ''))}\n"
                 f"API端口：{RUNTIME.port}\n"
-                f"行情：{market_data_type_label(MARKET_DATA_TYPE)}\n"
+                f"策略行情：{state.signals.market_data_label}\n"
+                f"IB行情请求：{market_data_type_label(MARKET_DATA_TYPE)}\n"
                 "IB Gateway 已连接，账户数据已同步。\n"
                 "Telegram Agent 与交易监控运行正常。",
                 attempts=5,

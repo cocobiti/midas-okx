@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 asyncio.set_event_loop(asyncio.new_event_loop())
@@ -81,6 +81,19 @@ class FakeSignals:
 
     def _get_bars(self, symbol, count):
         return []
+
+
+class FakeExternalSignals(FakeSignals):
+    uses_external_realtime_quotes = True
+
+    def __init__(self, quote):
+        self.quote = quote
+
+    def latest_quote(self, symbol):
+        return self.quote
+
+    def latest_quotes(self, symbols):
+        return {symbol: self.quote for symbol in symbols}
 
 
 class TraderTests(unittest.TestCase):
@@ -277,7 +290,6 @@ class TraderTests(unittest.TestCase):
         self.assertIn("只读", message)
 
     def test_live_runtime_rejects_delayed_quote(self):
-        from datetime import timezone
         self.ib.current_ticker = SimpleNamespace(
             marketDataType=3,
             bid=99.9,
@@ -289,6 +301,42 @@ class TraderTests(unittest.TestCase):
         price, error = trader._execution_price("AAPL", "long")
         self.assertEqual(price, 0)
         self.assertIn("不是实时", error)
+
+    def test_live_runtime_accepts_fresh_external_iex_quote(self):
+        quote = SimpleNamespace(
+            bid=99.9,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            feed="iex",
+        )
+        runtime = RuntimeSafety("live", 4001, False, "U123", True)
+        trader = DayTrader(
+            self.ib,
+            "U123",
+            FakeExternalSignals(quote),
+            {"risk": {}, "execution": {"max_quote_age_seconds": 15}},
+            runtime=runtime,
+        )
+        price, error = trader._execution_price("AAPL", "long")
+        self.assertEqual(price, 100.0)
+        self.assertEqual(error, "")
+
+    def test_external_quote_preheat_does_not_subscribe_ib_market_data(self):
+        quote = SimpleNamespace(
+            bid=99.9,
+            ask=100.0,
+            timestamp=datetime.now(timezone.utc),
+            feed="iex",
+        )
+        trader = DayTrader(
+            self.ib,
+            "DU123",
+            FakeExternalSignals(quote),
+            {"risk": {}},
+        )
+        trader.EXPECTED_PREHEAT_SYMBOLS = 1
+        self.assertTrue(trader.preheat(timeout=1))
+        self.assertEqual(trader._preheat_data_count, 1)
 
     def test_modify_stop_updates_existing_order_without_cancelling(self):
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 104)

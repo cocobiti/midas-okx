@@ -53,6 +53,8 @@ risk:
   take_profit_pct: 0.010
 
 data:
+  provider: "alpaca"
+  alpaca_feed: "iex"  # 免费单交易所实时行情；升级 SIP 后再改为 sip
   market_data_type: 1
   warmup_bars: 50
   history_days: 30

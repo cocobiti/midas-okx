@@ -160,6 +160,27 @@ class DayTrader:
                 logger.warning("订阅 %s 预热行情失败: %s", sym, exc)
         return contracts
 
+    def _uses_external_quotes(self) -> bool:
+        return bool(getattr(self.signals, "uses_external_realtime_quotes", False))
+
+    def _preheat_external_quotes(self) -> bool:
+        symbols = self.signals.get_watched_symbols()
+        try:
+            quotes = self.signals.latest_quotes(symbols)
+        except Exception as exc:
+            logger.warning("外部实时行情预热失败: %s", exc)
+            self._preheat_data_count = 0
+            return False
+        self._preheat_data_count = sum(
+            1
+            for quote in quotes.values()
+            if self._positive_number(getattr(quote, "bid", 0))
+            and self._positive_number(getattr(quote, "ask", 0))
+        )
+        required = min(self.EXPECTED_PREHEAT_SYMBOLS, len(symbols))
+        self._preheated = required > 0 and self._preheat_data_count >= required
+        return self._preheated
+
     def _preheat_ready_count_for(self, contracts: list) -> int:
         ready = 0
         for contract in contracts:
@@ -185,6 +206,10 @@ class DayTrader:
         """
         if self._preheated:
             return True
+        if should_stop and should_stop():
+            return False
+        if self._uses_external_quotes():
+            return self._preheat_external_quotes()
 
         contracts = self._start_preheat_subscriptions()
         if not contracts:
@@ -211,6 +236,17 @@ class DayTrader:
         """Preheat on the IB asyncio loop; ib_insync subscriptions are not thread-safe."""
         if self._preheated:
             return True
+        if should_stop and should_stop():
+            return False
+        if self._uses_external_quotes():
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._preheat_external_quotes),
+                    timeout=max(1, timeout),
+                )
+            except asyncio.TimeoutError:
+                logger.warning("外部实时行情预热超时")
+                return False
         contracts = self._start_preheat_subscriptions()
         if not contracts:
             return False
@@ -556,14 +592,15 @@ class DayTrader:
             target_notional = min(target_notional, self.max_order_notional)
 
         price, quote_error = self._execution_price(symbol, direction)
-        if price <= 0 and not self.live_mode:
+        if price <= 0 and not self.live_mode and not self._uses_external_quotes():
             bars = self.signals._get_bars(symbol, 1)
             if bars:
                 price = bars[-1].close
         if price <= 0:
             if self.live_mode:
                 self.paused = True
-            return f"{symbol} 无可用于下单的 IBKR 实时报价: {quote_error}"
+            source = "外部实时" if self._uses_external_quotes() else "IBKR 实时"
+            return f"{symbol} 无可用于下单的{source}报价: {quote_error}"
 
         size = int(target_notional / price)
         if size < 1:
@@ -802,7 +839,36 @@ class DayTrader:
         return number if math.isfinite(number) and number > 0 else 0.0
 
     def _execution_price(self, symbol: str, direction: str):
-        """Return a broker quote suitable for sizing; live mode never falls back."""
+        """Return a validated quote suitable for sizing and a crossing IOC limit."""
+        if self._uses_external_quotes():
+            try:
+                quote = self.signals.latest_quote(symbol)
+            except Exception as exc:
+                return 0.0, f"外部实时行情不可用: {exc}"
+
+            bid = self._positive_number(getattr(quote, "bid", 0))
+            ask = self._positive_number(getattr(quote, "ask", 0))
+            if not bid or not ask or ask < bid:
+                return 0.0, "外部行情缺少有效双边报价"
+            midpoint = (bid + ask) / 2
+            spread_pct = (ask - bid) / midpoint if midpoint else float("inf")
+            if spread_pct > self.max_spread_pct:
+                return 0.0, (
+                    f"点差 {spread_pct * 100:.3f}% 超过上限 "
+                    f"{self.max_spread_pct * 100:.3f}%"
+                )
+            quote_time = getattr(quote, "timestamp", None)
+            if not isinstance(quote_time, datetime):
+                return 0.0, "外部行情没有有效时间戳"
+            if quote_time.tzinfo is None:
+                quote_time = quote_time.replace(tzinfo=timezone.utc)
+            age = (
+                datetime.now(timezone.utc) - quote_time.astimezone(timezone.utc)
+            ).total_seconds()
+            if age < -5 or age > self.max_quote_age_seconds:
+                return 0.0, f"外部行情已过期（{age:.1f} 秒）"
+            return (ask if direction == "long" else bid), ""
+
         ticker = self.ib.ticker(Stock(symbol, "SMART", "USD"))
         if not ticker:
             try:

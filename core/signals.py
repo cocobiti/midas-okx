@@ -1,20 +1,24 @@
 """
 5 层策略信号引擎 v4
-数据: Yahoo Finance 5 分钟 K 线（实盘强制校验最新 K 线时间）
+数据: Alpaca/Yahoo Finance 5 分钟 K 线（实盘强制校验最新 K 线时间）
 策略: 趋势 + 均值回归 + 流动性 + 多时间框架 + 新闻情感
 时区: America/New_York（自动处理夏令时）
 """
 
 import time
 import math
+import logging
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Dict, Optional, List, Tuple
 from dataclasses import dataclass
 import threading
 from functools import lru_cache
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import pytz
+
+from core.market_data import AlpacaMarketData, MarketDataError
 
 ET = pytz.timezone('America/New_York')
 _bar_cache: Dict[str, Tuple[float, list]] = {}
@@ -129,11 +133,21 @@ class SignalEngine:
         self.max_signal_bar_age_seconds = float(
             data_config.get("max_signal_bar_age_seconds", 600)
         )
+        self.market_data_provider = str(
+            data_config.get("provider", "yahoo")
+        ).strip().lower()
+        if self.market_data_provider not in {"yahoo", "alpaca"}:
+            raise ValueError(f"不支持的行情源: {self.market_data_provider}")
+        self.market_data = (
+            AlpacaMarketData.from_env(data_config)
+            if self.market_data_provider == "alpaca"
+            else None
+        )
         self._data_ready: Dict[str, bool] = {}
         self._news_bias: Dict[str, float] = {}
         self._last_eval: Dict[str, float] = {}
         self._order_updates: List[Tuple[str, str, float]] = []
-        self._use_yfinance = True
+        self._use_yfinance = self.market_data is None
 
     @staticmethod
     def et_now() -> datetime:
@@ -271,7 +285,27 @@ class SignalEngine:
         }
 
     def warmup(self) -> int:
-        all_bars = fetch_batch(self.watched, days=max(5, self.history_days))
+        if self.market_data:
+            all_bars = {}
+            workers = min(5, max(1, len(self.watched)))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(self._fetch_external_bars, symbol): symbol
+                    for symbol in self.watched
+                }
+                for future in as_completed(futures):
+                    symbol = futures[future]
+                    try:
+                        bars = future.result()
+                    except Exception as exc:
+                        logging.getLogger("midas").warning(
+                            "%s 的 Alpaca K 线预热失败: %s", symbol, exc
+                        )
+                        continue
+                    if bars:
+                        all_bars[symbol] = bars
+        else:
+            all_bars = fetch_batch(self.watched, days=max(5, self.history_days))
         ready = 0
         for symbol in self.watched:
             bars = all_bars.get(symbol)
@@ -288,6 +322,24 @@ class SignalEngine:
     @property
     def using_yfinance(self) -> bool:
         return self._use_yfinance
+
+    @property
+    def uses_external_realtime_quotes(self) -> bool:
+        return self.market_data is not None
+
+    @property
+    def market_data_label(self) -> str:
+        return self.market_data.label if self.market_data else "Yahoo Finance"
+
+    def latest_quotes(self, symbols: list):
+        if not self.market_data:
+            return {}
+        return self.market_data.latest_quotes(symbols)
+
+    def latest_quote(self, symbol: str):
+        if not self.market_data:
+            raise MarketDataError("未配置外部实时行情源")
+        return self.market_data.latest_quote(symbol)
 
     def evaluate(self, symbol: str) -> dict:
         now = self.et_now()
@@ -449,6 +501,14 @@ class SignalEngine:
         cached = _cached(symbol, count)
         if cached:
             return cached[-count:]
+        if self.market_data:
+            try:
+                return self._fetch_external_bars(symbol)[-count:]
+            except MarketDataError as exc:
+                logging.getLogger("midas").warning(
+                    "%s 的 Alpaca K 线获取失败: %s", symbol, exc
+                )
+                return []
         # 如果没缓存，用 yfinance 单独拉取
         if not _yf_request_allowed():
             return []
@@ -471,8 +531,30 @@ class SignalEngine:
             _note_yf_failure(e)
             return []
 
+    def _fetch_external_bars(self, symbol: str) -> list:
+        if not self.market_data:
+            return []
+        raw_bars = self.market_data.bars(
+            symbol,
+            days=max(5, self.history_days),
+        )
+        bars = [
+            BarData(
+                time=bar.time.astimezone(ET),
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+            )
+            for bar in raw_bars
+        ]
+        if bars:
+            _bar_cache[symbol] = (time.time(), bars)
+        return bars
+
     def _bars_are_fresh(self, bars: list, now: Optional[datetime] = None) -> bool:
-        """Reject stale/future Yahoo bars before a live trading decision."""
+        """Reject stale/future signal bars before a live trading decision."""
         if not bars:
             return False
         bar_time = getattr(bars[-1], "time", None)
