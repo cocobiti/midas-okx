@@ -376,14 +376,15 @@ class SignalEngine:
                  + l3 * self.WEIGHTS["liquidity"] + l4 * self.WEIGHTS["mtf"]
                  + l5 * self.WEIGHTS["news"])
 
+        score_value = float(score)
         return {
-            "symbol": symbol, "score": round(score, 4),
-            "buy_signal": score >= self.LIGHT_BUY,
-            "strong_buy": score >= self.STRONG_BUY,
+            "symbol": symbol, "score": round(score_value, 4),
+            "buy_signal": bool(score_value >= float(self.LIGHT_BUY)),
+            "strong_buy": bool(score_value >= float(self.STRONG_BUY)),
             "layers": {
-                "trend": round(l1, 3), "mean_rev": round(l2, 3),
-                "liquidity": round(l3, 3), "mtf": round(l4, 3),
-                "news": round(l5, 3),
+                "trend": round(float(l1), 3), "mean_rev": round(float(l2), 3),
+                "liquidity": round(float(l3), 3), "mtf": round(float(l4), 3),
+                "news": round(float(l5), 3),
             },
         }
 

@@ -1,5 +1,8 @@
+import json
 import unittest
 from datetime import datetime, timedelta
+
+import numpy as np
 
 from core.signals import BarData, ET, SignalEngine
 
@@ -78,6 +81,26 @@ class SignalTests(unittest.TestCase):
         self.assertTrue(self.engine._bars_are_fresh(fresh, now=now))
         self.assertFalse(self.engine._bars_are_fresh(stale, now=now))
         self.assertFalse(self.engine._bars_are_fresh(future, now=now))
+
+    def test_evaluate_returns_json_native_values(self):
+        now = ET.localize(datetime(2026, 7, 20, 10, 0))
+        bars = make_bars(100, 0.1)
+        self.engine.et_now = lambda: now
+        self.engine.is_market_hours = lambda current: True
+        self.engine._data_ready["AAPL"] = True
+        self.engine._get_bars = lambda symbol, count: bars[-count:]
+        self.engine._trend_score = lambda values: np.float64(0.7)
+        self.engine._mean_rev_score = lambda values: np.float64(0.6)
+        self.engine._liquidity_score = lambda values: np.float64(0.5)
+        self.engine._mtf_score = lambda symbol: np.float64(0.8)
+        self.engine._news_bias["AAPL"] = np.float64(0.4)
+
+        result = self.engine.evaluate("AAPL")
+        json.dumps(result)
+        self.assertIs(type(result["score"]), float)
+        self.assertIs(type(result["buy_signal"]), bool)
+        self.assertIs(type(result["strong_buy"]), bool)
+        self.assertTrue(all(type(value) is float for value in result["layers"].values()))
 
 
 if __name__ == "__main__":

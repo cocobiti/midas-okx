@@ -17,8 +17,25 @@ import time
 from datetime import datetime
 from typing import Optional
 
+import numpy as np
+
 from core.account import get_account_metrics
 from core.config_store import ConfigError, ConfigStore
+
+
+def _json_default(value):
+    """Convert scientific-library and timestamp values to JSON-native types."""
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _json_dumps(value) -> str:
+    return json.dumps(value, indent=2, ensure_ascii=False, default=_json_default)
 
 
 class ToolExecutor:
@@ -134,7 +151,7 @@ class ToolExecutor:
             result = get_account_metrics(self.ib, accounts[0])
             if not result:
                 return "账户数据尚未同步，请稍后重试"
-            return json.dumps(result, indent=2, ensure_ascii=False)
+            return _json_dumps(result)
         except Exception as e:
             return f"获取失败: {e}"
 
@@ -147,14 +164,14 @@ class ToolExecutor:
             results = [self.signals.evaluate(symbol) for symbol in symbol_list]
         else:
             return "信号引擎未初始化"
-        return json.dumps(results, indent=2, ensure_ascii=False)
+        return _json_dumps(results)
 
     def tool_get_signals(self, args: dict) -> str:
         symbol = args.get("symbol", "")
         if not symbol or not self.signals:
             return "请指定品种"
         result = self.signals.evaluate(symbol)
-        return json.dumps(result, indent=2, ensure_ascii=False)
+        return _json_dumps(result)
 
     def tool_trade(self, args: dict) -> str:
         if not self.trader:
@@ -228,7 +245,7 @@ class ToolExecutor:
         stats = self.experience.get_strategy_weights_stats()
         if not stats:
             return "暂无统计数据"
-        return json.dumps(stats, indent=2, ensure_ascii=False)
+        return _json_dumps(stats)
 
     # ─── 新增：股票池管理 ───
     def tool_add_symbol(self, args: dict) -> str:

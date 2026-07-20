@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
+
 os.environ.setdefault("MIMO_API_KEY", "test-key")
 os.environ.setdefault("DEEPSEEK_API_KEY", "test-key")
 os.environ.setdefault("GEMINI_API_KEY", "test-key")
@@ -78,6 +80,19 @@ class AgentToolTests(unittest.TestCase):
         executor.signals = FakeSignals()
         result = json.loads(executor.tool_market_scan({"symbols": "aapl, msft"}))
         self.assertEqual([item["symbol"] for item in result], ["AAPL", "MSFT"])
+
+    def test_market_scan_serializes_numpy_values(self):
+        executor = ToolExecutor()
+        executor.signals = FakeSignals()
+        executor.signals.evaluate = lambda symbol: {
+            "symbol": symbol,
+            "score": np.float64(0.75),
+            "buy_signal": np.bool_(True),
+            "layers": {"values": np.array([0.5, 0.75])},
+        }
+        result = json.loads(executor.tool_market_scan({"symbols": "AAPL"}))
+        self.assertIs(result[0]["buy_signal"], True)
+        self.assertEqual(result[0]["layers"]["values"], [0.5, 0.75])
 
     def _configured_executor(self):
         temporary = tempfile.TemporaryDirectory()
