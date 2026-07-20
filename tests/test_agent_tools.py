@@ -1,6 +1,11 @@
 import json
+import os
 import unittest
 from types import SimpleNamespace
+
+os.environ.setdefault("MIMO_API_KEY", "test-key")
+os.environ.setdefault("DEEPSEEK_API_KEY", "test-key")
+os.environ.setdefault("GEMINI_API_KEY", "test-key")
 
 from agent.router import AgentRouter
 from agent.tools import ToolExecutor
