@@ -156,8 +156,14 @@ class ToolExecutor:
             return f"获取失败: {e}"
 
     def tool_market_scan(self, args: dict) -> str:
-        symbols = args.get("symbols", "AAPL,TSLA,NVDA,MSFT,QQQ,SPY,AMD,META,GOOGL,AMZN")
-        symbol_list = [symbol.strip().upper() for symbol in symbols.split(",") if symbol.strip()]
+        # Full-pool scans must be deterministic. The model must not silently
+        # replace the configured watchlist with a subset it invented.
+        symbol_list = list((self.config or {}).get("symbols") or [])
+        if not symbol_list and self.signals:
+            getter = getattr(self.signals, "get_watched_symbols", None)
+            symbol_list = list(getter() if getter else getattr(self.signals, "watched", []))
+        if not symbol_list:
+            return "当前股票池为空"
         if self.scanner:
             results = self.scanner.scan(",".join(symbol_list))
         elif self.signals:
@@ -165,6 +171,15 @@ class ToolExecutor:
         else:
             return "信号引擎未初始化"
         return _json_dumps(results)
+
+    def tool_get_watchlist(self, args: dict) -> str:
+        symbols = list((self.config or {}).get("symbols") or [])
+        if not symbols and self.signals:
+            getter = getattr(self.signals, "get_watched_symbols", None)
+            symbols = list(getter() if getter else getattr(self.signals, "watched", []))
+        if not symbols:
+            return "当前股票池为空"
+        return f"当前股票池共 {len(symbols)} 只：" + ", ".join(symbols)
 
     def tool_get_signals(self, args: dict) -> str:
         symbol = args.get("symbol", "")
@@ -385,9 +400,10 @@ TOOL_DEFINITIONS = [
     {"name": "get_balance", "description": "查询账户余额和购买力", "parameters": {}},
     {
         "name": "market_scan",
-        "description": "扫描指定品种的市场状态",
-        "parameters": {"symbols": {"type": "string", "description": "逗号分隔的品种列表，如 AAPL,TSLA,NVDA"}},
+        "description": "扫描当前配置中的完整股票池；不得自行缩减为部分股票",
+        "parameters": {},
     },
+    {"name": "get_watchlist", "description": "查询当前配置中权威、完整的自选股票池及股票数量", "parameters": {}},
     {
         "name": "get_signals",
         "description": "获取指定品种的5层策略评分信号",

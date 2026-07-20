@@ -78,12 +78,22 @@ class AgentToolTests(unittest.TestCase):
     def test_market_scan_falls_back_to_signal_engine(self):
         executor = ToolExecutor()
         executor.signals = FakeSignals()
-        result = json.loads(executor.tool_market_scan({"symbols": "aapl, msft"}))
-        self.assertEqual([item["symbol"] for item in result], ["AAPL", "MSFT"])
+        executor.config = {"symbols": ["AAPL", "MSFT", "NVDA"]}
+        result = json.loads(executor.tool_market_scan({"symbols": "AAPL"}))
+        self.assertEqual([item["symbol"] for item in result], ["AAPL", "MSFT", "NVDA"])
+
+    def test_get_watchlist_uses_authoritative_config(self):
+        executor = ToolExecutor()
+        executor.signals = FakeSignals()
+        executor.config = {"symbols": ["AAPL", "MSFT", "NVDA"]}
+        result = executor.tool_get_watchlist({})
+        self.assertIn("共 3 只", result)
+        self.assertIn("AAPL, MSFT, NVDA", result)
 
     def test_market_scan_serializes_numpy_values(self):
         executor = ToolExecutor()
         executor.signals = FakeSignals()
+        executor.config = {"symbols": ["AAPL"]}
         executor.signals.evaluate = lambda symbol: {
             "symbol": symbol,
             "score": np.float64(0.75),

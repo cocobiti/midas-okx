@@ -234,13 +234,17 @@ class AgentRouter:
         if tools.config:
             risk = tools.config.get("risk", {})
             schedule = tools.config.get("schedule", {})
+            symbols = list(tools.config.get("symbols") or [])
             prompt += (
                 "\n\n## 当前生效规则（以此为准）\n"
                 f"- 单笔最大名义仓位：{float(risk.get('max_position_pct', 0)) * 100:.3f}%\n"
                 f"- 日内最大亏损：{float(risk.get('max_daily_loss_pct', 0)) * 100:.3f}%\n"
                 f"- 最大同时持仓：{int(risk.get('max_concurrent_positions', 0))} 笔\n"
                 f"- 新开仓开始：{schedule.get('entry_start', '9:35')} ET\n"
-                f"- 收盘前 {int(schedule.get('force_exit_minutes_before_close', 10))} 分钟强制退出"
+                f"- 收盘前 {int(schedule.get('force_exit_minutes_before_close', 10))} 分钟强制退出\n"
+                f"- 当前完整股票池（{len(symbols)} 只）：{', '.join(symbols)}\n"
+                "- market_scan 始终扫描上述完整股票池；不要把某次回复中出现的部分股票误称为完整股票池\n"
+                "- 用户询问股票池数量或名单时，调用 get_watchlist 获取权威结果"
             )
         if self.memory and self.memory.long_summaries:
             prompt += "\n\n## 历史对话摘要\n" + "\n".join(self.memory.long_summaries[-5:])
