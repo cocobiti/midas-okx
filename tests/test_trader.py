@@ -6,6 +6,7 @@ from types import SimpleNamespace
 asyncio.set_event_loop(asyncio.new_event_loop())
 
 from core.trader import DayTrader, Position, validate_account_mode
+from core.safety import RuntimeSafety
 
 
 class Event:
@@ -49,6 +50,12 @@ class FakeIB:
 
     def positions(self):
         return []
+
+    def ticker(self, contract):
+        return getattr(self, "current_ticker", None)
+
+    def reqMktData(self, *args, **kwargs):
+        return None
 
 
 class FakeSignals:
@@ -97,6 +104,22 @@ class TraderTests(unittest.TestCase):
         self.trader._on_order_status(trade)
         self.assertNotIn("AAPL", self.trader.open_trades)
 
+    def test_cancelled_parent_after_partial_fill_keeps_position_and_pauses(self):
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+        pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        self.trader.open_trades["AAPL"] = pos
+        trade = FakeTrade(
+            SimpleNamespace(orderId=10, totalQuantity=10),
+            status="Cancelled",
+            filled=3,
+            avg_fill_price=100.25,
+        )
+        self.trader._on_order_status(trade)
+        self.assertIn("AAPL", self.trader.open_trades)
+        self.assertEqual(pos.entry_size, 3)
+        self.assertEqual(pos.state, "ACTIVE")
+        self.assertTrue(self.trader.paused)
+
     def test_cancelled_child_does_not_invent_closed_position(self):
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
         pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
@@ -135,6 +158,27 @@ class TraderTests(unittest.TestCase):
         started = __import__("time").monotonic()
         self.assertFalse(self.trader.preheat(timeout=30, should_stop=lambda: True))
         self.assertLess(__import__("time").monotonic() - started, 1)
+
+    def test_readonly_runtime_cannot_enable_trading(self):
+        runtime = RuntimeSafety("live", 4001, True, "U123", True)
+        trader = DayTrader(self.ib, "U123", FakeSignals(), {"risk": {}}, runtime=runtime)
+        ok, message = trader.enable_trading()
+        self.assertFalse(ok)
+        self.assertIn("只读", message)
+
+    def test_live_runtime_rejects_delayed_quote(self):
+        from datetime import timezone
+        self.ib.current_ticker = SimpleNamespace(
+            marketDataType=3,
+            bid=99.9,
+            ask=100.0,
+            time=datetime.now(timezone.utc),
+        )
+        runtime = RuntimeSafety("live", 4001, False, "U123", True)
+        trader = DayTrader(self.ib, "U123", FakeSignals(), {"risk": {}}, runtime=runtime)
+        price, error = trader._execution_price("AAPL", "long")
+        self.assertEqual(price, 0)
+        self.assertIn("不是实时", error)
 
 
 if __name__ == "__main__":

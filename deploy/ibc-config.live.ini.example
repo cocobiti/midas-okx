@@ -1,0 +1,10 @@
+# Copy selected values into /home/ubuntu/ibc/config.ini only during a planned live cutover.
+# Never commit the real username or password.
+IbLoginId=YOUR_LIVE_USERNAME
+IbPassword=YOUR_LIVE_PASSWORD
+TradingMode=live
+AcceptNonBrokerageAccountWarning=yes
+ReadOnlyApi=yes
+OverrideTwsApiPort=4001
+ExistingSessionDetectedAction=primary
+ReloginAfterSecondFactorAuthenticationTimeout=yes

@@ -1,5 +1,5 @@
 [Unit]
-Description=IB Gateway (Paper Trading)
+Description=IB Gateway (IBC mode defined by external config.ini)
 After=xvfb.service network-online.target
 Requires=xvfb.service
 Wants=network-online.target
@@ -19,4 +19,3 @@ PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
-

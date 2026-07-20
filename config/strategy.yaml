@@ -2,7 +2,7 @@
 # 美股日内波段交易
 
 # ─── IB 连接 ───
-ib_port: 7497
+ib_port: 4002
 ib_client_id: 1
 account: ""   # 留空自动获取
 paper_only: true  # 安全锁：仅允许 DU 开头的 IBKR 模拟账户
@@ -55,6 +55,7 @@ risk:
 
 # ─── 数据 ───
 data:
+  market_data_type: 1            # 当前账户已有美股实时非汇总行情；模拟盘优先请求实时
   warmup_bars: 50               # 预热所需最小 bar 数
   history_days: 30              # 多周期聚合所需历史天数
   bar_size: "5 mins"            # K 线粒度
@@ -63,6 +64,8 @@ data:
 # ─── 执行 ───
 execution:
   liquidate_on_shutdown: false  # 服务重启时保留 broker 端保护单，不盲目强平
+  max_quote_age_seconds: 15     # 实盘模板会强制校验 IBKR 行情新鲜度
+  max_spread_pct: 0.003         # 最大允许点差 0.30%
 
 # ─── 经验库 ───
 experience:

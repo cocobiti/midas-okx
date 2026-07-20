@@ -50,7 +50,14 @@ def check_heartbeat(path: Path, max_age: float) -> tuple[bool, str]:
     return age <= max_age, f"距上次心跳 {age:.0f} 秒"
 
 
-def check_ib_api(host: str, port: int, client_id: int, timeout: float = 5.0) -> tuple[bool, str]:
+def check_ib_api(
+    host: str,
+    port: int,
+    client_id: int,
+    mode: str = "paper",
+    expected_account: str = "",
+    timeout: float = 5.0,
+) -> tuple[bool, str]:
     """Perform a real, read-only IB API handshake instead of only checking a port."""
     ib = None
     try:
@@ -60,6 +67,13 @@ def check_ib_api(host: str, port: int, client_id: int, timeout: float = 5.0) -> 
         ib = IB()
         ib.connect(host, port, clientId=client_id, timeout=timeout, readonly=True)
         accounts = ib.managedAccounts()
+        if mode == "paper" and not any(account.upper().startswith("D") for account in accounts):
+            return False, "账户模式异常：模拟盘未返回 D/DU 账户"
+        if mode == "live":
+            if not expected_account:
+                return False, "实盘未配置 EXPECTED_IBKR_ACCOUNT"
+            if expected_account not in accounts:
+                return False, "IB 返回账户与实盘预期账户不一致"
         return ib.isConnected(), f"连接成功，账户数 {len(accounts)}"
     except Exception as exc:
         return False, f"握手失败：{exc}"
@@ -116,11 +130,13 @@ def main() -> int:
     host = os.getenv("IBKR_HOST", "127.0.0.1")
     port = int(os.getenv("IBKR_PORT", "4002"))
     client_id = int(os.getenv("IBKR_HEALTH_CLIENT_ID", "98"))
+    mode = os.getenv("TRADING_MODE", "paper").strip().lower()
+    expected_account = os.getenv("EXPECTED_IBKR_ACCOUNT", "").strip().upper()
     checks = {
         "IB Gateway 服务": check_service("ibgateway.service"),
         "Midas 服务": check_service("midas.service"),
         "IB 端口": check_tcp(host, port),
-        "IB API": check_ib_api(host, port, client_id),
+        "IB API": check_ib_api(host, port, client_id, mode, expected_account),
         "Midas 心跳": check_heartbeat(args.heartbeat, args.heartbeat_max_age),
     }
     healthy = all(result[0] for result in checks.values())

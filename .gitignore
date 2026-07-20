@@ -1,4 +1,5 @@
 .env
+config/strategy.live.yaml
 .venv/
 venv/
 __pycache__/

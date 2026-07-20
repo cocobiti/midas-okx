@@ -13,7 +13,7 @@
 import time
 import logging
 import threading
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timezone
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List
 
@@ -22,6 +22,7 @@ import numpy as np
 from ib_insync import IB, Stock, MarketOrder, LimitOrder, StopOrder, Order, Trade
 
 from core.account import get_net_liquidation
+from core.safety import RuntimeSafety
 
 logger = logging.getLogger("midas")
 
@@ -50,6 +51,7 @@ class Position:
     atr_value: float = 0.0
     trailing_activated: bool = False
     state: str = "PENDING_ENTRY"
+    protection_alerted: bool = False
 
 
 class DayTrader:
@@ -69,18 +71,37 @@ class DayTrader:
     }
     MAX_PER_SECTOR = 2
 
-    def __init__(self, ib: IB, account: str, signals, config: dict, notifier=None):
+    def __init__(
+        self,
+        ib: IB,
+        account: str,
+        signals,
+        config: dict,
+        notifier=None,
+        runtime: Optional[RuntimeSafety] = None,
+    ):
         self.ib = ib
         self.account = account
         self.signals = signals
         self.config = config
         self.notifier = notifier  # synchronous dispatcher: notifier(message: str)
+        self.runtime = runtime
+        self.live_mode = bool(runtime and runtime.is_live)
+        self.readonly = bool(runtime and runtime.readonly)
 
         # 风控参数 (支持平铺或嵌套在 risk 下)
         risk_conf = config.get("risk", config)
         self.max_position_pct = risk_conf.get("max_position_pct", 0.01)
         self.max_daily_loss_pct = risk_conf.get("max_daily_loss_pct", 0.03)
         self.max_concurrent = risk_conf.get("max_concurrent_positions", 3)
+        self.max_order_notional = float(risk_conf.get("max_order_notional_usd", 0) or 0)
+        self.max_total_exposure = float(risk_conf.get("max_total_exposure_usd", 0) or 0)
+        self.max_daily_loss_usd = float(risk_conf.get("max_daily_loss_usd", 0) or 0)
+        self.max_daily_orders = int(risk_conf.get("max_daily_order_count", 0) or 0)
+        execution_conf = config.get("execution", {})
+        self.rth_only = bool(config.get("data", {}).get("rth_only", True))
+        self.max_quote_age_seconds = float(execution_conf.get("max_quote_age_seconds", 15))
+        self.max_spread_pct = float(execution_conf.get("max_spread_pct", 0.003))
         self.force_exit_time = dtime(15, 50)
 
         # 状态
@@ -88,6 +109,7 @@ class DayTrader:
         self.open_trades: Dict[str, Position] = {}
         self.daily_pnl = 0.0
         self.daily_start_balance = 0.0
+        self.daily_order_count = 0
         self._preheated = False
         self._preheat_data_count = 0
         self.experience = None  # ExperienceDB（外部注入）
@@ -153,6 +175,18 @@ class DayTrader:
         status = trade.orderStatus.status
         symbol = trade.contract.symbol if trade.contract else "?"
 
+        pos = self.open_trades.get(symbol)
+        if pos and pos.bracket and trade.order.orderId == pos.bracket.get("parent_id"):
+            requested = float(getattr(trade.order, "totalQuantity", pos.entry_size) or pos.entry_size)
+            filled = float(getattr(trade.orderStatus, "filled", 0) or 0)
+            if 0 < filled < requested and not pos.protection_alerted:
+                pos.protection_alerted = True
+                self.paused = True
+                self._notify(
+                    f"🚨 [部分成交保护]\n{symbol} 入场仅成交 {filled:g}/{requested:g} 股。\n"
+                    "已暂停新开仓，请立即核对 IBKR 子订单数量。"
+                )
+
         if status == "Filled":
             self._on_fill(trade)
         elif status in ("Cancelled", "Inactive"):
@@ -160,10 +194,23 @@ class DayTrader:
                 pos = self.open_trades[symbol]
                 # 如果取消的是入场父订单，必须清理内存，否则造成假持仓
                 if pos.bracket and trade.order.orderId == pos.bracket.get("parent_id"):
-                    logger.info(f"入场订单 {trade.order.orderId} 被取消 ({symbol})，从活跃持仓移除")
-                    del self.open_trades[symbol]
+                    filled = float(getattr(trade.orderStatus, "filled", 0) or 0)
+                    if filled > 0:
+                        pos.entry_size = int(filled)
+                        pos.entry_price = float(
+                            getattr(trade.orderStatus, "avgFillPrice", pos.entry_price)
+                            or pos.entry_price
+                        )
+                        pos.state = "ACTIVE"
+                        self.paused = True
+                        logger.critical("入场订单部分成交后取消: %s %s股", symbol, filled)
+                    else:
+                        logger.info(f"入场订单 {trade.order.orderId} 被取消 ({symbol})，从活跃持仓移除")
+                        del self.open_trades[symbol]
                 else:
                     logger.info(f"订单 {trade.order.orderId} 状态: {status} ({symbol})")
+                    if status == "Inactive" and pos.state == "ACTIVE":
+                        self._halt_for_missing_protection(pos, f"保护订单 {trade.order.orderId} 被拒绝")
 
     def _on_fill(self, trade: Trade):
         """
@@ -189,6 +236,8 @@ class DayTrader:
         if order_id == pos.bracket.get("parent_id"):
             pos.entry_price = avg_price
             pos.current_price = avg_price
+            pos.entry_size = int(filled)
+            pos.state = "ACTIVE"
             logger.info(
                 f"[入场成交] {symbol} {pos.direction.upper()} @ {avg_price:.2f} | "
                 f"{pos.entry_size} 股"
@@ -238,10 +287,33 @@ class DayTrader:
         pass
 
     # ─── 开仓 ───
+    def enable_trading(self):
+        """Release the daily pause only when runtime safety checks still hold."""
+        if not self.ib.isConnected():
+            self.paused = True
+            return False, "IB Gateway 未连接"
+        if self.readonly:
+            self.paused = True
+            return False, "API 当前为只读模式"
+        if self.live_mode and (not self.runtime or not self.runtime.live_acknowledged):
+            self.paused = True
+            return False, "实盘人工确认锁未通过"
+        if self._find_unprotected_positions():
+            self.paused = True
+            return False, "IBKR 存在未确认止损保护的持仓"
+        self.paused = False
+        return True, "日内交易已启动"
+
     def execute_signal(self, symbol: str, direction: str, reason: str = "") -> str:
         """执行交易信号"""
         if self.paused:
             return "交易暂停中，忽略信号"
+
+        symbol = (symbol or "").strip().upper()
+        if not symbol or direction not in {"long", "short"}:
+            return "交易参数无效"
+        if self.rth_only and not self.signals.is_market_hours():
+            return "仅允许美股常规交易时段下单"
 
         # 防止同一品种重复开仓
         if symbol in self.open_trades:
@@ -250,14 +322,23 @@ class DayTrader:
         if len(self.open_trades) >= self.max_concurrent:
             return f"已达最大持仓 {self.max_concurrent}，忽略 {direction} {symbol}"
 
+        conflict = self._broker_symbol_conflict(symbol)
+        if conflict:
+            self.paused = True
+            logger.critical("IBKR 状态冲突，已暂停交易: %s", conflict)
+            return conflict
+
         # 确保日起始余额已初始化
         if self.daily_start_balance <= 0:
             self.daily_start_balance = self._get_balance()
 
         # 检查日损上限
-        if self.daily_start_balance > 0 and \
-           self.daily_pnl <= -self.max_daily_loss_pct * self.daily_start_balance:
+        effective_pnl = self.reconcile_daily_pnl()
+        if self._daily_loss_reached(effective_pnl):
             return "日内亏损已达上限，停止交易"
+
+        if self.max_daily_orders and self.daily_order_count >= self.max_daily_orders:
+            return f"今日已达最大开仓次数 {self.max_daily_orders}"
 
         # 计算仓位
         balance = self._get_balance()
@@ -265,27 +346,30 @@ class DayTrader:
             self.paused = True
             logger.critical("无法读取账户净值，已暂停交易并拒绝开仓")
             return "无法获取账户余额，拒接开仓保护"
-        risk_amount = balance * self.max_position_pct
+        target_notional = balance * self.max_position_pct
+        if self.max_order_notional > 0:
+            target_notional = min(target_notional, self.max_order_notional)
 
-        ticker = self.ib.ticker(Stock(symbol, "SMART", "USD"))
-        price = 0.0
-        if ticker:
-            try:
-                mp = ticker.marketPrice()
-                if mp and not math.isnan(mp) and mp > 0:
-                    price = mp
-            except Exception:
-                pass
-            if price <= 0 and ticker.last and ticker.last > 0:
-                price = ticker.last
-        if price <= 0:
+        price, quote_error = self._execution_price(symbol, direction)
+        if price <= 0 and not self.live_mode:
             bars = self.signals._get_bars(symbol, 1)
             if bars:
                 price = bars[-1].close
         if price <= 0:
-            return f"{symbol} 无有效价格"
+            if self.live_mode:
+                self.paused = True
+            return f"{symbol} 无可用于下单的 IBKR 实时报价: {quote_error}"
 
-        size = max(1, int(risk_amount / price))
+        size = int(target_notional / price)
+        if size < 1:
+            return f"{symbol} 股价高于单笔仓位上限 ${target_notional:.2f}，拒绝强制买入 1 股"
+        order_notional = size * price
+        exposure = self._broker_exposure_usd()
+        if self.max_total_exposure > 0 and exposure + order_notional > self.max_total_exposure:
+            return (
+                f"总敞口将达到 ${exposure + order_notional:.2f}，"
+                f"超过上限 ${self.max_total_exposure:.2f}"
+            )
 
         # 板块去重检查
         sector = self.SECTOR_MAP.get(symbol, "Other")
@@ -335,6 +419,9 @@ class DayTrader:
         limit_price = round(price * (1.0005 if direction == "long" else 0.9995), 2)
         parent_order = LimitOrder(entry_action, size, limit_price, account=self.account)
         parent_order.tif = "IOC"
+        parent_order.orderRef = f"MIDAS-{int(time.time())}-{symbol}"
+        if self.live_mode:
+            parent_order.allOrNone = True
         parent_order.transmit = False  # 等子订单一起发送
 
         # 先发父订单以获取 orderId
@@ -374,6 +461,7 @@ class DayTrader:
         )
         self.open_trades[symbol] = pos
         pos.atr_value = atr
+        self.daily_order_count += 1
 
         result = (
             f"已开 {direction} {symbol} | "
@@ -448,6 +536,184 @@ class DayTrader:
             )
 
     # ─── 工具方法 ───
+    @staticmethod
+    def _positive_number(value) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return number if math.isfinite(number) and number > 0 else 0.0
+
+    def _execution_price(self, symbol: str, direction: str):
+        """Return a broker quote suitable for sizing; live mode never falls back."""
+        ticker = self.ib.ticker(Stock(symbol, "SMART", "USD"))
+        if not ticker:
+            try:
+                self.ib.reqMktData(Stock(symbol, "SMART", "USD"), "", False, False)
+            except Exception:
+                pass
+            return 0.0, "尚未收到 IBKR 行情"
+
+        if self.live_mode:
+            market_data_type = getattr(ticker, "marketDataType", None)
+            if market_data_type != 1:
+                return 0.0, f"行情类型不是实时数据（type={market_data_type}）"
+
+            bid = self._positive_number(getattr(ticker, "bid", 0))
+            ask = self._positive_number(getattr(ticker, "ask", 0))
+            if not bid or not ask or ask < bid:
+                return 0.0, "缺少有效双边报价"
+            midpoint = (bid + ask) / 2
+            spread_pct = (ask - bid) / midpoint if midpoint else float("inf")
+            if spread_pct > self.max_spread_pct:
+                return 0.0, (
+                    f"点差 {spread_pct * 100:.3f}% 超过上限 "
+                    f"{self.max_spread_pct * 100:.3f}%"
+                )
+
+            quote_time = getattr(ticker, "time", None)
+            if not quote_time:
+                return 0.0, "行情没有时间戳"
+            if quote_time.tzinfo is None:
+                quote_time = quote_time.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - quote_time.astimezone(timezone.utc)).total_seconds()
+            if age < -5 or age > self.max_quote_age_seconds:
+                return 0.0, f"行情已过期（{age:.1f} 秒）"
+            return (ask if direction == "long" else bid), ""
+
+        price = 0.0
+        try:
+            market = ticker.marketPrice()
+            if market and not math.isnan(market) and market > 0:
+                price = market
+        except Exception:
+            pass
+        if price <= 0:
+            price = self._positive_number(getattr(ticker, "last", 0))
+        return price, "IBKR 模拟盘报价不可用"
+
+    def _broker_symbol_conflict(self, symbol: str) -> str:
+        """Prevent local state drift from creating duplicate broker exposure."""
+        try:
+            for position in self.ib.positions():
+                account = getattr(position, "account", self.account)
+                contract = getattr(position, "contract", None)
+                if account == self.account and contract and contract.symbol == symbol \
+                        and float(position.position) != 0:
+                    return f"IBKR 已持有 {symbol}，本地状态不一致，拒绝重复开仓"
+            for trade in self.ib.openTrades():
+                contract = getattr(trade, "contract", None)
+                order = getattr(trade, "order", None)
+                if contract and contract.symbol == symbol and order \
+                        and getattr(order, "account", self.account) == self.account:
+                    return f"IBKR 已有 {symbol} 活动订单，拒绝重复开仓"
+        except Exception as exc:
+            return f"无法核对 IBKR 持仓/订单，拒绝开仓: {exc}"
+        return ""
+
+    def _broker_exposure_usd(self) -> float:
+        exposure = 0.0
+        try:
+            for position in self.ib.positions():
+                if getattr(position, "account", self.account) != self.account:
+                    continue
+                exposure += abs(float(position.position) * float(position.avgCost or 0))
+        except Exception as exc:
+            logger.warning("无法读取 IBKR 总敞口: %s", exc)
+            return float("inf") if self.live_mode else 0.0
+        local_exposure = sum(
+            abs(pos.entry_size * pos.entry_price) for pos in self.open_trades.values()
+        )
+        return max(exposure, local_exposure)
+
+    def _find_unprotected_positions(self) -> List[str]:
+        try:
+            stops = {
+                trade.contract.symbol
+                for trade in self.ib.openTrades()
+                if getattr(trade, "contract", None)
+                and getattr(trade, "order", None)
+                and getattr(trade.order, "account", self.account) == self.account
+                and getattr(trade.order, "orderType", "") in {"STP", "STP LMT"}
+            }
+            return [
+                position.contract.symbol
+                for position in self.ib.positions()
+                if getattr(position, "account", self.account) == self.account
+                and float(position.position) != 0
+                and position.contract.symbol not in stops
+            ]
+        except Exception as exc:
+            logger.warning("核对保护订单失败: %s", exc)
+            return ["UNKNOWN"] if self.live_mode else []
+
+    def _halt_for_missing_protection(self, pos: Position, reason: str) -> None:
+        self.paused = True
+        if pos.protection_alerted:
+            return
+        pos.protection_alerted = True
+        logger.critical("%s 缺少有效保护订单: %s", pos.symbol, reason)
+        self._notify(
+            f"🚨 [保护订单异常]\n{pos.symbol}: {reason}\n"
+            "已暂停所有新开仓，请立即登录 IBKR 核对持仓和止损。"
+        )
+
+    def verify_protective_orders(self) -> bool:
+        """Make protection loss visible and halt entries; never invent protection."""
+        try:
+            open_ids = {
+                trade.order.orderId
+                for trade in self.ib.openTrades()
+                if getattr(trade, "order", None)
+            }
+        except Exception as exc:
+            if self.live_mode:
+                self.paused = True
+                logger.critical("无法读取保护订单，实盘已暂停: %s", exc)
+                return False
+            return True
+
+        all_protected = True
+        for pos in list(self.open_trades.values()):
+            if pos.state != "ACTIVE":
+                continue
+            stop_id = (pos.bracket or {}).get("stop_id")
+            target_id = (pos.bracket or {}).get("tp_id")
+            if not stop_id or stop_id not in open_ids:
+                all_protected = False
+                self._halt_for_missing_protection(pos, "IBKR 活动订单中未发现止损单")
+            elif not target_id or target_id not in open_ids:
+                logger.warning("%s 止盈单缺失，但止损保护仍在", pos.symbol)
+        return all_protected
+
+    def _broker_daily_pnl(self) -> Optional[float]:
+        try:
+            rows = self.ib.pnl(self.account)
+            if rows is None:
+                return None
+            if not isinstance(rows, (list, tuple)):
+                rows = [rows]
+            for row in rows:
+                value = float(getattr(row, "dailyPnL", float("nan")))
+                if math.isfinite(value):
+                    return value
+        except Exception:
+            pass
+        return None
+
+    def reconcile_daily_pnl(self) -> float:
+        """Prefer IBKR daily PnL (includes restarts/manual trades) when available."""
+        broker_pnl = self._broker_daily_pnl()
+        return broker_pnl if broker_pnl is not None else self.daily_pnl
+
+    def _daily_loss_reached(self, effective_pnl: float) -> bool:
+        limits = []
+        if self.daily_start_balance > 0 and self.max_daily_loss_pct > 0:
+            limits.append(self.max_daily_loss_pct * self.daily_start_balance)
+        if self.max_daily_loss_usd > 0:
+            limits.append(self.max_daily_loss_usd)
+        return bool(limits) and effective_pnl <= -min(limits)
+
     def _get_balance(self) -> float:
         try:
             return get_net_liquidation(self.ib, self.account)
@@ -479,16 +745,18 @@ class DayTrader:
 
     def check_daily_stop(self) -> bool:
         """检查是否需要日停"""
+        self.verify_protective_orders()
         if self.daily_start_balance <= 0:
             self.daily_start_balance = self._get_balance()
-        if self.daily_start_balance > 0 and \
-           self.daily_pnl <= -self.max_daily_loss_pct * self.daily_start_balance:
+        effective_pnl = self.reconcile_daily_pnl()
+        if self._daily_loss_reached(effective_pnl):
             self.paused = True
             self._notify(
                 f"🚨 [风控熔断]\n"
                 f"━━━━━━━━━━━━━━\n"
-                f"日内亏损：{self.daily_pnl:+.2f}\n"
-                f"熔断上限：{self.max_daily_loss_pct*100:.0f}%\n"
+                f"IBKR/本地有效日内盈亏：{effective_pnl:+.2f}\n"
+                f"比例上限：{self.max_daily_loss_pct*100:.2f}%\n"
+                f"金额上限：${self.max_daily_loss_usd:.2f}\n"
                 f"━━━━━━━━━━━━━━\n"
                 f"机器人状态：交易已强制暂停 ⏸️"
             )
@@ -516,6 +784,8 @@ class DayTrader:
             positions = self.ib.positions()
             synced = 0
             for p in positions:
+                if getattr(p, "account", self.account) != self.account:
+                    continue
                 sym = p.contract.symbol if p.contract else None
                 if not sym or sym in self.open_trades:
                     continue

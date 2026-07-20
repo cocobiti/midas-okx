@@ -37,7 +37,8 @@ asyncio.set_event_loop(_loop)
 from ib_insync import IB
 
 from core.signals import SignalEngine
-from core.trader import DayTrader, validate_account_mode
+from core.trader import DayTrader
+from core.safety import load_runtime_safety, masked_account, validate_runtime_safety
 from core.tasks import BackgroundTaskManager
 from core.rag import ExperienceDB
 from agent.llm import llm
@@ -62,7 +63,8 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 # ─── 配置 ───
 try:
     import yaml
-    with open("config/strategy.yaml") as f:
+    CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
+    with open(CONFIG_PATH, encoding="utf-8") as f:
         CONFIG = yaml.safe_load(f)
 except Exception:
     CONFIG = {
@@ -75,6 +77,11 @@ except Exception:
         "max_concurrent_positions": 2,
         "warmup_bars": 50,
     }
+
+RUNTIME = load_runtime_safety(CONFIG)
+MARKET_DATA_TYPE = 1 if RUNTIME.is_live else int(
+    CONFIG.get("data", {}).get("market_data_type", 3)
+)
 
 
 # ─── 全局状态 ───
@@ -165,20 +172,36 @@ async def init_core():
     logger.info("连接 IB...")
     await state.ib.connectAsync(
         host=os.getenv("IBKR_HOST", "127.0.0.1"),
-        port=int(os.getenv("IBKR_PORT", str(CONFIG.get("ib_port", 4002)))),
+        port=RUNTIME.port,
         clientId=int(os.getenv("IBKR_CLIENT_ID", str(CONFIG.get("ib_client_id", 1)))),
+        readonly=RUNTIME.readonly,
     )
     logger.info("IB 已连接")
-    
-    # 设置市场数据类型为延迟（3），防止无订阅时报错
-    state.ib.reqMarketDataType(3)
 
-    # 获取账号
-    if not CONFIG.get("account"):
-        accounts = state.ib.managedAccounts()
-        CONFIG["account"] = accounts[0] if accounts else ""
-    validate_account_mode(CONFIG["account"], CONFIG.get("paper_only", True))
-    logger.info(f"账户: {CONFIG['account']}")
+    # 实盘不允许自动选择账户；账户、运行模式、端口和人工确认必须一致。
+    configured_account = CONFIG.get("account", "")
+    accounts = state.ib.managedAccounts()
+    connected_account = configured_account or (accounts[0] if accounts else "")
+    if connected_account and connected_account not in accounts:
+        raise ValueError(f"配置账户不在 IB 可管理账户列表中: {masked_account(connected_account)}")
+    validate_runtime_safety(
+        RUNTIME,
+        configured_account=configured_account,
+        connected_account=connected_account,
+        paper_only=CONFIG.get("paper_only", True),
+    )
+    CONFIG["account"] = connected_account
+
+    # 模拟盘允许延迟行情；实盘必须请求实时行情，单笔下单前还会再次验证。
+    state.ib.reqMarketDataType(MARKET_DATA_TYPE)
+    logger.info(
+        "运行模式=%s 账户=%s API端口=%s API只读=%s 行情类型=%s",
+        RUNTIME.mode,
+        masked_account(CONFIG["account"]),
+        RUNTIME.port,
+        RUNTIME.readonly,
+        "实时" if MARKET_DATA_TYPE == 1 else f"类型 {MARKET_DATA_TYPE}",
+    )
     try:
         await asyncio.wait_for(
             state.ib.accountSummaryAsync(CONFIG["account"]),
@@ -186,6 +209,10 @@ async def init_core():
         )
     except Exception as exc:
         logger.warning("账户摘要预加载失败，将使用连接时缓存: %s", exc)
+    try:
+        state.ib.reqPnL(CONFIG["account"])
+    except Exception as exc:
+        logger.warning("账户日内盈亏订阅失败，将保留本地成交统计: %s", exc)
 
     def on_disconnected():
         if state.prepared and not state.shutting_down and not state.ib_outage_active:
@@ -230,7 +257,14 @@ async def init_core():
 
     # 初始化各组件
     state.signals = SignalEngine(state.ib, CONFIG)
-    state.trader = DayTrader(state.ib, CONFIG["account"], state.signals, CONFIG, notifier=tg_notify)
+    state.trader = DayTrader(
+        state.ib,
+        CONFIG["account"],
+        state.signals,
+        CONFIG,
+        notifier=tg_notify,
+        runtime=RUNTIME,
+    )
     state.experience = ExperienceDB("data/experience.db")
     state.trader.experience = state.experience  # 注入经验库引用，供 _record_exit 使用
 
@@ -417,7 +451,7 @@ async def job_daily_review():
     
     # 记录当日总盈亏
     today = datetime.now().strftime('%Y-%m-%d')
-    pnl = state.trader.daily_pnl
+    pnl = state.trader.reconcile_daily_pnl()
     summary = state.experience.get_pnl_summary(days=1)
     win_rate_str = summary.get("win_rate", "0%").strip('%')
     win_rate = float(win_rate_str) / 100 if win_rate_str else 0.0
@@ -607,9 +641,14 @@ async def start_tg_bot():
             await query.answer()
             logger.info(f"收到 Telegram 按钮点击: {query.data}")
             if query.data == "start_trade":
-                state.trader.paused = False
-                logger.info("已切换为允许交易状态")
-                await query.edit_message_text(text=f"{query.message.text}\n\n✅ 机器人状态：已启动今日交易 🚀")
+                ok, message = state.trader.enable_trading()
+                if ok:
+                    logger.info("已切换为允许交易状态")
+                    suffix = "✅ 机器人状态：已启动今日交易 🚀"
+                else:
+                    logger.warning("拒绝启动交易: %s", message)
+                    suffix = f"⛔ 启动失败：{message}"
+                await query.edit_message_text(text=f"{query.message.text}\n\n{suffix}")
             elif query.data == "pause_trade":
                 state.trader.paused = True
                 logger.info("已切换为暂停交易状态")
@@ -768,8 +807,14 @@ async def main():
     print("DEBUG: Telegram Bot 完成", flush=True)
     if state.prepared and state.ib.isConnected() and state.tg_app:
         try:
+            mode_name = "实盘" if RUNTIME.is_live else "模拟盘"
+            access_name = "只读" if RUNTIME.readonly else "可下单"
             await _send_telegram_with_retry(
                 "🟢 [Midas 已就绪]\n"
+                f"运行模式：{mode_name}（{access_name}）\n"
+                f"账户：{masked_account(CONFIG.get('account', ''))}\n"
+                f"API端口：{RUNTIME.port}\n"
+                f"行情：{'实时，逐笔验证' if MARKET_DATA_TYPE == 1 else f'类型 {MARKET_DATA_TYPE}'}\n"
                 "IB Gateway 已连接，账户数据已同步。\n"
                 "Telegram Agent 与交易监控运行正常。",
                 attempts=5,
@@ -800,9 +845,11 @@ async def main():
                 try:
                     await state.ib.connectAsync(
                         host=os.getenv("IBKR_HOST", "127.0.0.1"),
-                        port=int(os.getenv("IBKR_PORT", str(CONFIG.get("ib_port", 4002)))),
+                        port=RUNTIME.port,
                         clientId=int(os.getenv("IBKR_CLIENT_ID", str(CONFIG.get("ib_client_id", 1)))),
+                        readonly=RUNTIME.readonly,
                     )
+                    state.ib.reqMarketDataType(MARKET_DATA_TYPE)
                     if state.ib.isConnected() and state.on_ib_connected:
                         state.on_ib_connected()
                 except Exception as e:
@@ -814,6 +861,7 @@ async def main():
                 _last_reset_date = today
                 state.trader.daily_pnl = 0.0
                 state.trader.daily_start_balance = 0.0
+                state.trader.daily_order_count = 0
                 state.trader.paused = True  # 每天重置为暂停，需手动启动
                 state.signals.clear_news_bias()
                 logger.info(f"日重置完成: {today}")

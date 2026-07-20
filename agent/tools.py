@@ -75,8 +75,8 @@ class ToolExecutor:
     def tool_start_trading(self, args: dict) -> str:
         if self.trader is None:
             return "交易引擎未初始化"
-        self.trader.paused = False
-        return "日内交易已启动"
+        ok, message = self.trader.enable_trading()
+        return message if ok else f"拒绝启动交易：{message}"
 
     def tool_stop_trading(self, args: dict) -> str:
         if self.trader is None:
@@ -257,10 +257,17 @@ class ToolExecutor:
     def tool_set_risk_params(self, args: dict) -> str:
         if not self.config:
             return "配置未初始化"
+        if self.trader and getattr(self.trader, "live_mode", False):
+            return "实盘禁止通过 Agent 修改风控；请人工修改配置并重启核验"
             
         risk = self.config.setdefault("risk", {})
         updates = []
-        for key in ["max_daily_loss_pct", "stop_loss_pct", "take_profit_pct", "max_position_pct", "max_concurrent_positions"]:
+        for key in [
+            "max_daily_loss_pct", "max_daily_loss_usd", "stop_loss_pct",
+            "take_profit_pct", "max_position_pct", "max_order_notional_usd",
+            "max_total_exposure_usd", "max_daily_order_count",
+            "max_concurrent_positions",
+        ]:
             if key in args:
                 val = args[key]
                 risk[key] = val
@@ -287,7 +294,12 @@ class ToolExecutor:
     def tool_get_realized_pnl(self, args: dict) -> str:
         if not self.trader:
             return "交易引擎未初始化"
-        return f"今日已实现总盈亏: ${self.trader.daily_pnl:.2f}\n今日初始资金: ${self.trader.daily_start_balance:.2f}"
+        effective = self.trader.reconcile_daily_pnl()
+        return (
+            f"今日本地已实现盈亏: ${self.trader.daily_pnl:.2f}\n"
+            f"IBKR/本地有效日内盈亏: ${effective:.2f}\n"
+            f"今日初始资金: ${self.trader.daily_start_balance:.2f}"
+        )
 
     def tool_get_open_orders(self, args: dict) -> str:
         if not self.ib or not self.ib.isConnected():

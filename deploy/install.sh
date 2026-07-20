@@ -17,7 +17,8 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y python3-venv rsync xvfb
 install -d -o "${APP_USER}" -g "${APP_USER}" "${TARGET_DIR}"
 if [[ "${SOURCE_DIR}" != "${TARGET_DIR}" ]]; then
   rsync -a --delete \
-    --exclude .git --exclude .env --exclude venv --exclude logs --exclude data \
+    --exclude .git --exclude .env --exclude config/strategy.live.yaml \
+    --exclude venv --exclude logs --exclude data \
     "${SOURCE_DIR}/" "${TARGET_DIR}/"
 fi
 install -d -o "${APP_USER}" -g "${APP_USER}" "${TARGET_DIR}/logs" "${TARGET_DIR}/data"

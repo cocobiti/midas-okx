@@ -64,3 +64,25 @@ IBKR_INTEGRATION=1 IBKR_PAPER_ORDER_TEST=1 python -m unittest tests.test_ibkr_in
 - 应用每天重置为暂停，需通过授权 Telegram 会话启动交易。
 - `.env`、日志、数据目录、IBC 凭据和运行时生成的策略快照均被 `.gitignore` 排除。
 - 云主机完全宕机时，本机定时器无法告警；应额外启用腾讯云主机/公网探测告警。
+
+## 实盘预备与切换
+
+仓库默认永远是模拟盘配置。`paper_only=false` 本身不能解锁实盘；程序还会同时校验实盘端口、配置账户、环境变量预期账户和固定人工确认字符串。实盘下单只接受 IBKR 实时、双边、未过期且点差合格的报价，不会使用 Yahoo 数据兜底。
+
+1. 复制 `config/strategy.live.example.yaml` 为 `config/strategy.live.yaml`，写入明确的 `U...` 实盘账户。该文件不会提交 Git，也不会被部署脚本覆盖。
+2. 首先以影子只读模式连接 1～2 个交易日：
+
+```dotenv
+MIDAS_CONFIG=config/strategy.live.yaml
+IBKR_PORT=4001
+TRADING_MODE=live
+IBKR_READONLY=true
+EXPECTED_IBKR_ACCOUNT=Uxxxxxxx
+LIVE_TRADING_ACK=I_UNDERSTAND_LIVE_TRADING
+```
+
+3. IBC 使用 `TradingMode=live`、`OverrideTwsApiPort=4001` 和 `ReadOnlyApi=yes`。确认余额、持仓、活动订单、实时行情和 Telegram 启动横幅均正确。
+4. 正式小额试运行时把 IBC `ReadOnlyApi` 与 `IBKR_READONLY` 都改为 `no/false`。实盘模板默认限制为单仓、单笔/总敞口 500 美元、每日最多 5 次开仓，并以 0.25% 或 100 美元中更严格者触发熔断。
+5. 每个交易日仍必须从白名单 Telegram 会话人工启动。行情不是实时、报价超过 15 秒、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
+
+实盘与模拟盘不要共用同一用户名并发争用行情。切换前备份 `/home/ubuntu/ibc/config.ini` 与 `/opt/midas/.env`；不要把任何真实凭据或 `strategy.live.yaml` 提交到仓库。
