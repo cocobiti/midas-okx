@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import os
 import socket
@@ -87,7 +88,11 @@ def send_telegram(message: str) -> None:
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         return
-    body = urllib.parse.urlencode({"chat_id": chat_id, "text": message}).encode()
+    body = urllib.parse.urlencode({
+        "chat_id": chat_id,
+        "text": message,
+        "parse_mode": "HTML",
+    }).encode()
     request = urllib.request.Request(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data=body,
@@ -147,11 +152,20 @@ def main() -> int:
         f"{name}={'正常' if ok else '异常'}（{detail}）"
         for name, (ok, detail) in checks.items()
     )
+    details_card = "\n".join(
+        f"{'✅' if ok else '❌'} <b>{html.escape(name)}</b>：{html.escape(detail)}"
+        for name, (ok, detail) in checks.items()
+    )
     notification_sent = False
     if needs_notification:
-        prefix = "✅ Midas 服务恢复" if healthy else "🚨 Midas 健康检查失败"
+        prefix = "✅ Midas · 服务恢复" if healthy else "🚨 Midas · 健康检查失败"
         try:
-            send_telegram(f"{prefix}\n{details}")
+            send_telegram(
+                f"<b>{prefix}</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                f"{details_card}\n"
+                "━━━━━━━━━━━━━━"
+            )
             notification_sent = True
         except Exception as exc:
             details = f"{details}，Telegram 告警发送异常（{exc}）"

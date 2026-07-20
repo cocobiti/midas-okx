@@ -19,7 +19,9 @@ import sys
 import os
 import signal
 import asyncio
+import html
 import logging
+import re
 import time
 from datetime import datetime, time as dtime, timezone
 from pathlib import Path
@@ -148,7 +150,18 @@ async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
         return
     for attempt in range(1, attempts + 1):
         try:
-            await state.tg_app.bot.send_message(chat_id=chat_id, text=message)
+            reply_markup = (
+                trade_control_markup()
+                if state.trader and should_attach_trade_controls(message)
+                else None
+            )
+            await state.tg_app.bot.send_message(
+                chat_id=chat_id,
+                text=format_push_card(message),
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
             logger.info("Telegram 通知发送成功")
             return
         except Exception as exc:
@@ -188,6 +201,147 @@ def is_allowed_telegram_chat(chat_id) -> bool:
            or os.getenv("TELEGRAM_CHAT_ID") or "")
     allowed = {value.strip() for value in raw.split(",") if value.strip()}
     return bool(allowed) and str(chat_id) in allowed
+
+
+def format_push_card(message: str) -> str:
+    """Render plain internal notifications as consistent Telegram HTML cards."""
+    value = str(message or "").strip()
+    if not value:
+        return "📣 <b>Midas 通知</b>"
+    if "<b>" in value or "<code>" in value:
+        return value
+
+    lines = [line.strip() for line in value.splitlines()]
+    lines = [line for line in lines if line and set(line) not in ({"━"}, {"─"}, {"-"})]
+    if not lines:
+        return "📣 <b>Midas 通知</b>"
+    title = html.escape(lines[0])
+    body = []
+    for line in lines[1:]:
+        escaped = html.escape(line)
+        separator = "：" if "：" in line else (":" if ":" in line else "")
+        if separator:
+            key, detail = line.split(separator, 1)
+            if key.strip() and detail.strip():
+                escaped = f"<b>{html.escape(key.strip())}{separator}</b>{html.escape(detail.strip())}"
+        body.append(escaped)
+    content = "\n".join(body)
+    return (
+        f"<b>{title}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"{content}\n" if content else f"<b>{title}</b>\n"
+    ) + "━━━━━━━━━━━━━━"
+
+
+PAUSE_REASON_LABELS = {
+    "operator_paused": "你通过 Telegram 暂停了自动交易",
+    "operator_stopped": "你要求停止交易",
+    "daily_loss_limit": "日内亏损达到风控上限",
+    "account_balance_unavailable": "IBKR 账户净值暂不可用",
+    "broker_state_conflict": "IBKR 与本地持仓或订单状态冲突",
+    "entry_partial_fill": "入场订单发生部分成交",
+    "entry_partial_cancel": "部分成交后的入场订单被取消",
+    "exit_order_failed": "平仓订单失败",
+    "execution_quote_unavailable": "执行报价不可用",
+    "partial_fill_protection_failed": "部分成交后的保护单校验失败",
+    "protective_order_missing": "持仓缺少有效保护单",
+    "protective_orders_unreadable": "无法读取 IBKR 保护单",
+    "restored_position_unprotected": "恢复的持仓缺少止损保护",
+    "stop_modification_failed": "移动止损修改失败",
+    "session_state_persist_failed": "持续交易授权无法安全保存",
+}
+
+
+def trading_pause_reason_label(reason: str) -> str:
+    reason = str(reason or "").strip()
+    if reason in PAUSE_REASON_LABELS:
+        return PAUSE_REASON_LABELS[reason]
+    if reason.startswith("restart_restore_failed:"):
+        return "服务重启后的安全校验未通过"
+    if reason.startswith("reconnect_restore_failed:"):
+        return "IB Gateway 重连后的安全校验未通过"
+    if reason.startswith("new_day_restore_failed:"):
+        return "新交易日安全校验未通过"
+    if reason == "operator_authorized":
+        return "持续交易授权有效"
+    return "尚未启用持续交易授权"
+
+
+def should_attach_trade_controls(message: str) -> bool:
+    return any(token in str(message) for token in (
+        "已暂停",
+        "暂停新开仓",
+        "安全熔断",
+        "风控熔断",
+        "保持暂停",
+        "连接异常断开",
+        "交易授权存储异常",
+    ))
+
+
+def trade_control_markup():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    active = bool(state.trader and not state.trader.paused)
+    primary = (
+        InlineKeyboardButton("⏸️ 暂停自动交易", callback_data="pause_trade")
+        if active
+        else InlineKeyboardButton("▶️ 重新校验并启动", callback_data="start_trade")
+    )
+    return InlineKeyboardMarkup([
+        [primary],
+        [InlineKeyboardButton("🔄 刷新运行状态", callback_data="refresh_trade")],
+    ])
+
+
+def trading_control_card(action_result: str = "") -> str:
+    trader = state.trader
+    ib_connected = bool(state.ib and state.ib.isConnected())
+    raw_session = TRADING_SESSION.load()
+    authorized = bool(
+        CONFIG.get("account")
+        and TRADING_SESSION.authorized_intent(CONFIG["account"], RUNTIME.mode)
+    )
+    active = bool(trader and not trader.paused)
+    if state.ib_outage_active and authorized:
+        trading_state = "🟡 临时暂停，IB 重连后自动恢复"
+    elif active and authorized:
+        trading_state = "🟢 已启动（持续授权）"
+    elif active:
+        trading_state = "🔴 状态异常：运行中但授权未持久化"
+    else:
+        trading_state = "⏸️ 已暂停"
+
+    mode_label = "🧪 模拟盘" if RUNTIME.mode == "paper" else "💰 实盘"
+    et_time = "尚未同步"
+    market_state = "尚未同步"
+    if state.signals:
+        try:
+            now = state.signals.et_now()
+            et_time = now.strftime("%Y-%m-%d %H:%M:%S %Z")
+            market_state = "🟢 常规交易中" if state.signals.is_market_hours(now) else "⚪ 非常规交易时段"
+        except Exception:
+            pass
+    positions = len(trader.open_trades) if trader else 0
+    daily_orders = int(getattr(trader, "daily_order_count", 0)) if trader else 0
+    reason = trading_pause_reason_label(raw_session.get("reason", ""))
+    result_line = f"\n<b>操作结果：</b>{html.escape(action_result)}\n" if action_result else ""
+    return (
+        "🎛️ <b>Midas 交易控制台</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"运行环境：{mode_label}\n"
+        f"IB Gateway：{'🟢 已连接' if ib_connected else '🔴 未连接'}\n"
+        f"自动交易：{trading_state}\n"
+        f"持续授权：{'🟢 有效' if authorized else '⚪ 未启用'}\n"
+        f"最近状态：{html.escape(reason)}\n"
+        f"市场状态：{market_state}\n"
+        f"美东时间：<code>{html.escape(et_time)}</code>\n"
+        f"当前持仓：{positions} / {CONFIG.get('risk', CONFIG).get('max_positions', 0)}\n"
+        f"今日开仓：{daily_orders} 笔"
+        f"{result_line}"
+        "━━━━━━━━━━━━━━\n"
+        "ℹ️ 暂停按钮只停止新开仓；已有持仓仍由止损/止盈保护。"
+    )
 
 
 def update_heartbeat() -> None:
@@ -590,7 +744,7 @@ async def job_daily_review():
     emoji = "🟩" if pnl > 0 else "🟥"
     formatted_review = tg_html(review)
     msg = (
-        f"📝 <b>[Midas 盘后复盘与总结]</b>\n"
+        f"📝 <b>Midas · 盘后复盘与总结</b>\n"
         f"━━━━━━━━━━━━━━\n"
         f"今日总盈亏：${pnl:+.2f} {emoji}\n"
         f"今日交易笔数：{total_trades} 笔\n"
@@ -617,34 +771,24 @@ async def job_morning_card():
         return
         
     try:
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-        
         balance = state.trader._get_balance()
         status = "🟢 正常" if state.ib.isConnected() else "🔴 未连接"
         
         msg = (
-            f"🌅 <b>[Midas 早盘播报]</b>\n"
+            f"🌅 <b>Midas · 早盘概览</b>\n"
             f"━━━━━━━━━━━━━━\n"
-            f"当前总资金：${balance:,.2f}\n"
-            f"IB Gateway：{status}\n"
-            f"风控最大日损：{CONFIG.get('risk', CONFIG).get('max_daily_loss_pct', 0.03)*100:.0f}%\n"
+            f"<b>当前总资金：</b>${balance:,.2f}\n"
+            f"<b>IB Gateway：</b>{status}\n"
+            f"<b>风控最大日损：</b>{CONFIG.get('risk', CONFIG).get('max_daily_loss_pct', 0.03)*100:.2f}%\n"
+            f"<b>自动交易：</b>{'🟢 已启动（持续授权）' if state.trader and not state.trader.paused else '⏸️ 已暂停'}\n"
             f"━━━━━━━━━━━━━━\n"
-            f"当前自动交易：{'已启动（持续授权）' if state.trader and not state.trader.paused else '已暂停'}\n"
-            f"需要调整状态吗？"
+            f"可使用下方按钮查看或调整运行状态。"
         )
-        
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ 启动持续交易", callback_data="start_trade"),
-                InlineKeyboardButton("⏸️ 暂停自动交易", callback_data="pause_trade")
-            ]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
         
         await state.tg_app.bot.send_message(
             chat_id=chat_id, 
             text=msg, 
-            reply_markup=reply_markup,
+            reply_markup=trade_control_markup(),
             parse_mode='HTML'
         )
     except Exception as e:
@@ -676,9 +820,6 @@ async def job_weekly_weights():
     state.signals.WEIGHTS = new_weights
     logger.info(f"权重已更新: {new_weights}")
 
-
-import html
-import re
 
 def tg_html(text: str) -> str:
     text = html.escape(text)
@@ -752,6 +893,31 @@ async def start_tg_bot():
                 logger.warning(f"HTML parse error: {e}")
                 await update.message.reply_text(reply, parse_mode=None)
 
+        async def show_trade_panel(update: Update, action_result: str = "", *, edit: bool = False):
+            text = trading_control_card(action_result)
+            markup = trade_control_markup()
+            if edit and update.callback_query:
+                await update.callback_query.edit_message_text(
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+            elif update.message:
+                await update.message.reply_text(
+                    text=text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                    disable_web_page_preview=True,
+                )
+
+        async def handle_trade_command(update: Update, context):
+            chat_id = update.effective_chat.id
+            if not is_allowed_telegram_chat(chat_id):
+                logger.warning("拒绝非白名单用户访问交易控制台: %s", chat_id)
+                return
+            await show_trade_panel(update)
+
         async def handle_callback(update: Update, context):
             query = update.callback_query
             chat_id = update.effective_chat.id
@@ -765,6 +931,9 @@ async def start_tg_bot():
             await query.answer()
             logger.info(f"收到 Telegram 按钮点击: {query.data}")
             if query.data == "start_trade":
+                if not state.trader:
+                    await show_trade_panel(update, "交易引擎尚未初始化", edit=True)
+                    return
                 ok, message = state.trader.enable_trading()
                 if ok:
                     try:
@@ -775,24 +944,38 @@ async def start_tg_bot():
                         message = f"无法持久保存交易授权 ({exc})"
                 if ok:
                     logger.info("已切换为持续允许交易状态")
-                    suffix = "✅ 机器人状态：持续交易授权已启用 🚀"
+                    result = "✅ 安全校验通过，持续交易授权已启用"
                 else:
                     logger.warning("拒绝启动交易: %s", message)
-                    suffix = f"⛔ 启动失败：{message}"
-                await query.edit_message_text(text=f"{query.message.text}\n\n{suffix}")
+                    result = f"⛔ 启动失败：{message}"
+                await show_trade_panel(update, result, edit=True)
             elif query.data == "pause_trade":
-                state.trader.paused = True
+                if state.trader:
+                    state.trader.paused = True
                 revoke_trading_authorization("operator_paused")
                 logger.info("已切换为暂停交易状态")
-                await query.edit_message_text(text=f"{query.message.text}\n\n⏸️ 机器人状态：自动交易已暂停")
+                await show_trade_panel(
+                    update,
+                    "⏸️ 已暂停新开仓；已有持仓不会被强制平仓，保护单继续有效",
+                    edit=True,
+                )
+            elif query.data == "refresh_trade":
+                await show_trade_panel(update, "🔄 状态已刷新", edit=True)
 
         app = Application.builder().token(tg_token).build()
         state.tg_app = app
+        app.add_handler(CommandHandler("start", handle_trade_command))
+        app.add_handler(CommandHandler("trade", handle_trade_command))
+        app.add_handler(CommandHandler("status", handle_trade_command))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
         app.add_handler(CallbackQueryHandler(handle_callback))
         await app.initialize()
         await app.start()
         await app.updater.start_polling()
+        await app.bot.set_my_commands([
+            ("trade", "打开交易控制台"),
+            ("status", "查看交易与连接状态"),
+        ])
         logger.info("Telegram Bot 已启动")
     except ImportError:
         logger.info("python-telegram-bot 未安装，跳过 Telegram")
