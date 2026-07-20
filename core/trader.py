@@ -72,7 +72,7 @@ class DayTrader:
     """日内交易执行器 v2.1"""
 
     EXPECTED_PREHEAT_SYMBOLS = 10   # 预热期间需要的品种数量
-    PREHEAT_MIN_MINS = 2            # 预热最少分钟数
+    PREHEAT_MIN_SECONDS = 5         # 至少观察一个行情刷新周期
 
     SECTOR_MAP = {
         "AAPL": "Tech", "MSFT": "Tech", "GOOGL": "Tech", "META": "Tech",
@@ -186,7 +186,7 @@ class DayTrader:
                     pass
 
             if ready >= self.EXPECTED_PREHEAT_SYMBOLS \
-               and (time.time() - start) >= self.PREHEAT_MIN_MINS * 60:
+               and (time.time() - start) >= self.PREHEAT_MIN_SECONDS:
                 self._preheated = True
                 return True
 

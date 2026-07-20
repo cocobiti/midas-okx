@@ -227,6 +227,12 @@ class TraderTests(unittest.TestCase):
         self.assertFalse(self.trader.preheat(timeout=30, should_stop=lambda: True))
         self.assertLess(__import__("time").monotonic() - started, 1)
 
+    def test_preheat_can_finish_within_startup_timeout(self):
+        self.trader.EXPECTED_PREHEAT_SYMBOLS = 1
+        self.trader.PREHEAT_MIN_SECONDS = 0
+        self.ib.current_ticker = SimpleNamespace(last=100.0)
+        self.assertTrue(self.trader.preheat(timeout=1))
+
     def test_readonly_runtime_cannot_enable_trading(self):
         runtime = RuntimeSafety("live", 4001, True, "U123", True)
         trader = DayTrader(self.ib, "U123", FakeSignals(), {"risk": {}}, runtime=runtime)
