@@ -181,6 +181,60 @@ class ToolExecutor:
             return "当前股票池为空"
         return f"当前股票池共 {len(symbols)} 只：" + ", ".join(symbols)
 
+    def tool_get_market_status(self, args: dict) -> str:
+        """Return authoritative runtime clock and execution state."""
+        if not self.signals:
+            return "市场时钟不可用：信号引擎未初始化"
+        try:
+            now = self.signals.et_now()
+            session = self.signals.market_session(now.date())
+            market_open = bool(self.signals.is_market_hours(now))
+            schedule = (self.config or {}).get("schedule", {})
+            entry_start = datetime.strptime(
+                str(schedule.get("entry_start", "9:35")), "%H:%M"
+            ).time()
+            exit_minutes = int(schedule.get("force_exit_minutes_before_close", 10))
+            entry_window = bool(self.signals.is_entry_window(
+                now,
+                start=entry_start,
+                minutes_before_close=exit_minutes,
+            ))
+            weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+            if not session:
+                session_text = "NYSE 今日休市"
+            else:
+                open_time, close_time = session
+                current_time = now.time().replace(tzinfo=None)
+                if current_time < open_time:
+                    phase = "盘前"
+                elif current_time >= close_time:
+                    phase = "盘后"
+                else:
+                    phase = "交易中"
+                session_text = (
+                    f"NYSE {phase}（常规时段 {open_time.strftime('%H:%M')}-"
+                    f"{close_time.strftime('%H:%M')} ET）"
+                )
+
+            trader_state = "未初始化"
+            positions = 0
+            daily_orders = 0
+            if self.trader:
+                trader_state = "已暂停" if self.trader.paused else "已启动"
+                positions = len(self.trader.open_trades)
+                daily_orders = int(getattr(self.trader, "daily_order_count", 0))
+            ib_state = "已连接" if self.ib and self.ib.isConnected() else "未连接"
+            return (
+                f"当前美东时间：{now.strftime('%Y-%m-%d %H:%M:%S %Z')} "
+                f"{weekdays[now.weekday()]}\n"
+                f"市场状态：{session_text}；当前是否开盘={'是' if market_open else '否'}；"
+                f"是否允许新开仓时段={'是' if entry_window else '否'}\n"
+                f"交易系统：{trader_state}；IB Gateway={ib_state}；"
+                f"当前持仓={positions}；今日已提交开仓={daily_orders}"
+            )
+        except Exception as exc:
+            return f"市场时钟查询失败：{exc}"
+
     def tool_get_signals(self, args: dict) -> str:
         symbol = args.get("symbol", "")
         if not symbol or not self.signals:
@@ -400,10 +454,11 @@ TOOL_DEFINITIONS = [
     {"name": "get_balance", "description": "查询账户余额和购买力", "parameters": {}},
     {
         "name": "market_scan",
-        "description": "扫描当前配置中的完整股票池；不得自行缩减为部分股票",
+        "description": "按当前数据生成完整股票池的即时信号快照；这不代表定时扫描已运行或已经下单",
         "parameters": {},
     },
     {"name": "get_watchlist", "description": "查询当前配置中权威、完整的自选股票池及股票数量", "parameters": {}},
+    {"name": "get_market_status", "description": "查询权威美东日期、星期、NYSE 开闭市、开仓窗口、交易启停和持仓状态；回答现在是否开盘或为什么没下单时必须调用", "parameters": {}},
     {
         "name": "get_signals",
         "description": "获取指定品种的5层策略评分信号",

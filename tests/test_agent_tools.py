@@ -53,6 +53,22 @@ class FakeSignals:
             symbols=tuple(symbols),
         )]
 
+    @staticmethod
+    def et_now():
+        return datetime(2026, 7, 20, 10, 20, tzinfo=timezone.utc)
+
+    @staticmethod
+    def market_session(day):
+        return datetime.strptime("09:30", "%H:%M").time(), datetime.strptime("16:00", "%H:%M").time()
+
+    @staticmethod
+    def is_market_hours(now):
+        return True
+
+    @staticmethod
+    def is_entry_window(now, **kwargs):
+        return True
+
 
 class FakeTrader:
     live_mode = False
@@ -60,6 +76,8 @@ class FakeTrader:
     def __init__(self):
         self.open_trades = {}
         self.max_position_pct = 0.01
+        self.paused = True
+        self.daily_order_count = 0
 
     def _broker_symbol_conflict(self, symbol):
         return ""
@@ -89,6 +107,23 @@ class AgentToolTests(unittest.TestCase):
         result = executor.tool_get_watchlist({})
         self.assertIn("共 3 只", result)
         self.assertIn("AAPL, MSFT, NVDA", result)
+
+    def test_market_status_uses_runtime_clock_and_trader_state(self):
+        executor = ToolExecutor()
+        executor.signals = FakeSignals()
+        executor.trader = FakeTrader()
+        executor.ib = FakeIB()
+        executor.config = {
+            "schedule": {
+                "entry_start": "9:35",
+                "force_exit_minutes_before_close": 10,
+            }
+        }
+        result = executor.tool_get_market_status({})
+        self.assertIn("2026-07-20", result)
+        self.assertIn("星期一", result)
+        self.assertIn("当前是否开盘=是", result)
+        self.assertIn("交易系统：已暂停", result)
 
     def test_market_scan_serializes_numpy_values(self):
         executor = ToolExecutor()

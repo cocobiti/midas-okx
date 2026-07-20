@@ -231,6 +231,7 @@ class AgentRouter:
             AGENT_SOUL
             + f"\n\n当前运行时长: {int((time.time() - self._start_time) / 3600)} 小时"
         )
+        prompt += "\n\n## 当前权威运行状态\n" + tools.tool_get_market_status({})
         if tools.config:
             risk = tools.config.get("risk", {})
             schedule = tools.config.get("schedule", {})
@@ -244,7 +245,9 @@ class AgentRouter:
                 f"- 收盘前 {int(schedule.get('force_exit_minutes_before_close', 10))} 分钟强制退出\n"
                 f"- 当前完整股票池（{len(symbols)} 只）：{', '.join(symbols)}\n"
                 "- market_scan 始终扫描上述完整股票池；不要把某次回复中出现的部分股票误称为完整股票池\n"
-                "- 用户询问股票池数量或名单时，调用 get_watchlist 获取权威结果"
+                "- 用户询问股票池数量或名单时，调用 get_watchlist 获取权威结果\n"
+                "- 不得凭模型知识猜日期、星期或开闭市；必须使用当前权威运行状态或 get_market_status\n"
+                "- market_scan 只是即时信号快照，不能据此声称定时任务已扫描、订单已提交或成交"
             )
         if self.memory and self.memory.long_summaries:
             prompt += "\n\n## 历史对话摘要\n" + "\n".join(self.memory.long_summaries[-5:])
