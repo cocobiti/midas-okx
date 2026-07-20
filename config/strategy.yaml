@@ -54,7 +54,7 @@ risk:
 
 # ─── 数据 ───
 data:
-  market_data_type: 1            # 当前账户已有美股实时非汇总行情；模拟盘优先请求实时
+  market_data_type: 3            # 模拟盘使用 IB 延迟行情；实盘代码始终强制 type=1
   warmup_bars: 50               # 预热所需最小 bar 数
   history_days: 30              # 多周期聚合所需历史天数
   bar_size: "5 mins"            # K 线粒度

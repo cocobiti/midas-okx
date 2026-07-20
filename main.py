@@ -84,6 +84,15 @@ MARKET_DATA_TYPE = 1 if RUNTIME.is_live else int(
 )
 
 
+def market_data_type_label(value: int) -> str:
+    return {
+        1: "实时请求（实际权限在下单前逐笔验证）",
+        2: "冻结行情",
+        3: "延迟行情",
+        4: "延迟冻结行情",
+    }.get(value, f"未知类型 {value}")
+
+
 # ─── 全局状态 ───
 class AppState:
     def __init__(self):
@@ -200,7 +209,7 @@ async def init_core():
         masked_account(CONFIG["account"]),
         RUNTIME.port,
         RUNTIME.readonly,
-        "实时" if MARKET_DATA_TYPE == 1 else f"类型 {MARKET_DATA_TYPE}",
+        market_data_type_label(MARKET_DATA_TYPE),
     )
     try:
         await asyncio.wait_for(
@@ -915,7 +924,7 @@ async def main():
                 f"运行模式：{mode_name}（{access_name}）\n"
                 f"账户：{masked_account(CONFIG.get('account', ''))}\n"
                 f"API端口：{RUNTIME.port}\n"
-                f"行情：{'实时，逐笔验证' if MARKET_DATA_TYPE == 1 else f'类型 {MARKET_DATA_TYPE}'}\n"
+                f"行情：{market_data_type_label(MARKET_DATA_TYPE)}\n"
                 "IB Gateway 已连接，账户数据已同步。\n"
                 "Telegram Agent 与交易监控运行正常。",
                 attempts=5,
