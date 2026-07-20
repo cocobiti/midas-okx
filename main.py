@@ -374,7 +374,16 @@ async def init_core():
         logger.warning(f"启动同步持仓失败: {e}")
 
     current_trading_date = new_york_date()
+    raw_session = TRADING_SESSION.load()
     saved_session = TRADING_SESSION.authorized_intent(CONFIG["account"], RUNTIME.mode)
+    logger.info(
+        "TRADING_AUTH_STARTUP present=%s authorized=%s mode_match=%s account_match=%s",
+        bool(saved_session),
+        raw_session.get("authorized") is True,
+        raw_session.get("mode") == RUNTIME.mode,
+        raw_session.get("account_fingerprint")
+        == TRADING_SESSION._account_fingerprint(CONFIG["account"]),
+    )
     if saved_session:
         same_day = saved_session.get("trading_date") == current_trading_date
         state.trader.daily_start_balance = (
@@ -387,11 +396,11 @@ async def init_core():
         if restored:
             grant_trading_authorization()
             state.startup_trading_status = "已自动恢复持续交易授权 🚀"
-            logger.warning("已从持久会话自动恢复持续交易授权")
+            logger.warning("TRADING_AUTH_RESTORED 已从持久会话自动恢复持续交易授权")
         else:
             revoke_trading_authorization(f"restart_restore_failed:{restore_message}")
             state.startup_trading_status = f"恢复授权失败，保持暂停：{restore_message}"
-            logger.critical("恢复持续交易授权失败: %s", restore_message)
+            logger.critical("TRADING_AUTH_RESTORE_FAILED: %s", restore_message)
 
     logger.info("Midas 就绪")
 
