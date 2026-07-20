@@ -53,6 +53,7 @@ class Position:
     trailing_activated: bool = False
     state: str = "PENDING_ENTRY"
     protection_alerted: bool = False
+    entry_notified: bool = False
     entry_commission: float = 0.0
     entry_commission_complete: bool = False
     exit_order_id: int = 0
@@ -264,9 +265,11 @@ class DayTrader:
                         pos.state = "ACTIVE"
                         self.paused = True
                         logger.critical("入场订单部分成交后取消: %s %s股", symbol, filled)
+                        self._reconcile_protective_quantities(pos)
                     else:
                         logger.info(f"入场订单 {trade.order.orderId} 被取消 ({symbol})，从活跃持仓移除")
                         del self.open_trades[symbol]
+                        self._notify(f"⚪ [入场未成交]\n{symbol} IOC 入场订单已取消，未产生持仓。")
                 elif pos.state == "PENDING_EXIT" and trade.order.orderId == pos.exit_order_id:
                     pos.state = "ACTIVE"
                     pos.exit_order_id = 0
@@ -278,8 +281,14 @@ class DayTrader:
                     )
                 else:
                     logger.info(f"订单 {trade.order.orderId} 状态: {status} ({symbol})")
-                    if status == "Inactive" and pos.state == "ACTIVE":
-                        self._halt_for_missing_protection(pos, f"保护订单 {trade.order.orderId} 被拒绝")
+                    if pos.state == "ACTIVE" and pos.bracket:
+                        if trade.order.orderId == pos.bracket.get("stop_id"):
+                            self._halt_for_missing_protection(
+                                pos,
+                                f"止损订单 {trade.order.orderId} 状态异常：{status}",
+                            )
+                        elif trade.order.orderId == pos.bracket.get("tp_id"):
+                            logger.warning("%s 止盈订单 %s 状态异常：%s", symbol, trade.order.orderId, status)
 
     def _on_fill(self, trade: Trade):
         """
@@ -314,9 +323,19 @@ class DayTrader:
                 f"[入场成交] {symbol} {pos.direction.upper()} @ {avg_price:.2f} | "
                 f"{pos.entry_size} 股"
             )
-            # 对于市价单入场，这里往往与信号触发相差极小，如果上面 execute_signal 已经发了，
-            # 这里可以选择不再发送重复通知，或者发一个简略版的确认。
-            # 为了减少打扰，我们将 execute_signal 中的开仓通知移到这里（入场真正成交时发送）
+            if not pos.entry_notified:
+                pos.entry_notified = True
+                self._notify(
+                    f"🔔 [开仓已成交]\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"{symbol} {pos.direction.upper()}\n"
+                    f"实际成交价：${avg_price:.2f}\n"
+                    f"成交数量：{pos.entry_size} 股\n"
+                    f"止损价格：${pos.stop_loss:.2f}\n"
+                    f"止盈价格：${pos.take_profit:.2f}\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"机器人状态：持续监控中 🚀"
+                )
             return
 
         # ── 平仓成交（止损或止盈子订单）──
@@ -650,21 +669,21 @@ class DayTrader:
         self.daily_order_count += 1
 
         result = (
-            f"已开 {direction} {symbol} | "
-            f"入场价 {price:.2f} | 止损 {sl_price:.2f} | 止盈 {tp_price:.2f} | "
+            f"已提交 {direction} {symbol} IOC 入场订单 | "
+            f"参考价 {price:.2f} | 止损 {sl_price:.2f} | 止盈 {tp_price:.2f} | "
             f"仓位 {size} 股"
         )
 
         self._notify(
-            f"🔔 [交易通知]\n"
+            f"🟡 [入场订单已提交]\n"
             f"━━━━━━━━━━━━━━\n"
-            f"[开仓] {symbol} {direction.upper()}\n"
-            f"入场价格：${price:.2f}\n"
+            f"{symbol} {direction.upper()}（等待成交）\n"
+            f"限价：${limit_price:.2f}\n"
             f"止损价格：${sl_price:.2f} (SL)\n"
             f"止盈价格：${tp_price:.2f} (TP)\n"
             f"仓位大小：{size} 股\n"
             f"━━━━━━━━━━━━━━\n"
-            f"机器人状态：持续监控中 🚀"
+            f"订单类型：IOC，未立即成交将自动取消"
         )
 
         return result
@@ -683,6 +702,48 @@ class DayTrader:
                             break
                 except Exception:
                     pass
+
+    def _reconcile_protective_quantities(self, pos: Position) -> bool:
+        """Resize existing bracket children after an IOC partial fill, or fail closed."""
+        if not pos.bracket or pos.entry_size <= 0:
+            return False
+        try:
+            trades = {
+                int(t.order.orderId): t
+                for t in self.ib.openTrades()
+                if getattr(t, "order", None)
+            }
+            missing = []
+            for key, label in (("stop_id", "止损"), ("tp_id", "止盈")):
+                order_id = int(pos.bracket.get(key, 0) or 0)
+                trade = trades.get(order_id)
+                if not trade:
+                    missing.append(label)
+                    continue
+                order = trade.order
+                current_qty = int(float(getattr(order, "totalQuantity", 0) or 0))
+                if current_qty != pos.entry_size:
+                    order.totalQuantity = pos.entry_size
+                    contract = getattr(trade, "contract", None) or Stock(pos.symbol, "SMART", "USD")
+                    self.ib.placeOrder(contract, order)
+                    logger.warning(
+                        "%s 部分成交后将%s单数量由 %s 调整为 %s",
+                        pos.symbol,
+                        label,
+                        current_qty,
+                        pos.entry_size,
+                    )
+            if missing:
+                raise RuntimeError(f"未发现有效{'/'.join(missing)}子订单")
+            return True
+        except Exception as exc:
+            self.paused = True
+            logger.critical("%s 部分成交保护单核对失败: %s", pos.symbol, exc)
+            self._notify(
+                f"🚨 [部分成交保护异常]\n{pos.symbol}: {exc}\n"
+                "已暂停新开仓，请立即在 IBKR 核对实际持仓及保护单数量。"
+            )
+            return False
 
     # ─── 平仓 ───
     def exit_trade(self, pos: Position, reason: str = "") -> str:
@@ -1070,46 +1131,56 @@ class DayTrader:
     def update_trailing_stops(self):
         """盘中每5分钟调用一次，更新移动止损"""
         for sym, pos in list(self.open_trades.items()):
-            if pos.direction != "long" or pos.atr_value <= 0:
+            if pos.direction not in {"long", "short"} or pos.atr_value <= 0:
                 continue
-            ticker = self.ib.ticker(Stock(sym, "SMART", "USD"))
             current = 0.0
-            if ticker:
-                try:
-                    mp = ticker.marketPrice()
-                    if mp and not math.isnan(mp) and mp > 0:
-                        current = mp
-                except Exception:
-                    pass
-                if current <= 0 and ticker.last and ticker.last > 0:
-                    current = ticker.last
+            if self.live_mode:
+                # Long positions are valued conservatively at bid; shorts at ask.
+                quote_direction = "short" if pos.direction == "long" else "long"
+                current, quote_error = self._execution_price(sym, quote_direction)
+                if current <= 0:
+                    logger.warning("跳过 %s 移动止损：%s", sym, quote_error)
+                    continue
+            else:
+                ticker = self.ib.ticker(Stock(sym, "SMART", "USD"))
+                if ticker:
+                    try:
+                        mp = ticker.marketPrice()
+                        if mp and not math.isnan(mp) and mp > 0:
+                            current = mp
+                    except Exception:
+                        pass
+                    last = self._positive_number(getattr(ticker, "last", 0))
+                    if current <= 0 and last:
+                        current = last
             if current <= 0:
                 continue
 
             pos.current_price = current
-            unrealized = current - pos.entry_price
+            direction_sign = 1 if pos.direction == "long" else -1
+            unrealized = (current - pos.entry_price) * direction_sign
 
             # 浮盈 >= 3*ATR → 止损上移到 +1*ATR
             if unrealized >= 3 * pos.atr_value:
-                new_sl = round(pos.entry_price + pos.atr_value, 2)
-                if new_sl > pos.stop_loss:
-                    self._modify_stop(pos, new_sl)
+                new_sl = round(pos.entry_price + direction_sign * pos.atr_value, 2)
+                improves = new_sl > pos.stop_loss if pos.direction == "long" else new_sl < pos.stop_loss
+                if improves and self._modify_stop(pos, new_sl):
                     pos.trailing_activated = True
-                    logger.info(f"[移动止损] {sym} 浮盈 {unrealized:.2f} >= 3*ATR, 止损上移至 +1ATR {new_sl:.2f}")
+                    logger.info(f"[移动止损] {sym} 浮盈 {unrealized:.2f} >= 3*ATR, 止损锁定 1ATR {new_sl:.2f}")
                     self._notify(
                         f"🔒 [移动止损]\n"
                         f"━━━━━━━━━━━━━━\n"
                         f"{sym} 浮盈 ${unrealized:.2f}\n"
-                        f"止损上移至 ${new_sl:.2f} (+1ATR)\n"
+                        f"止损调整至 ${new_sl:.2f}（锁定 1ATR）\n"
                         f"━━━━━━━━━━━━━━"
                     )
             # 浮盈 >= 2*ATR → 止损上移到入场价（保本）
             elif unrealized >= 2 * pos.atr_value and not pos.trailing_activated:
                 new_sl = pos.entry_price
-                if new_sl > pos.stop_loss:
-                    self._modify_stop(pos, new_sl)
+                improves = new_sl > pos.stop_loss if pos.direction == "long" else new_sl < pos.stop_loss
+                if improves and self._modify_stop(pos, new_sl):
                     pos.trailing_activated = True
-                    logger.info(f"[移动止损] {sym} 浮盈 {unrealized:.2f} >= 2*ATR, 止损上移至保本 {new_sl:.2f}")
+                    logger.info(f"[移动止损] {sym} 浮盈 {unrealized:.2f} >= 2*ATR, 止损调整至保本 {new_sl:.2f}")
                     self._notify(
                         f"🔒 [移动止损]\n"
                         f"━━━━━━━━━━━━━━\n"
@@ -1118,26 +1189,45 @@ class DayTrader:
                         f"━━━━━━━━━━━━━━"
                     )
 
-    def _modify_stop(self, pos: Position, new_sl: float):
-        """修改现有止损单价格"""
+    def _modify_stop(self, pos: Position, new_sl: float) -> bool:
+        """Modify the broker's existing stop in place; never cancel it first."""
         if not pos.bracket:
-            return
+            return False
         stop_id = pos.bracket.get("stop_id")
         if not stop_id:
-            return
+            return False
         try:
+            stop_trade = None
             for t in self.ib.openTrades():
                 if t.order.orderId == stop_id:
-                    self.ib.cancelOrder(t.order)
+                    stop_trade = t
                     break
-            # 重新挂止损单
-            contract = Stock(pos.symbol, "SMART", "USD")
-            exit_action = "SELL" if pos.direction == "long" else "BUY"
-            new_stop = StopOrder(exit_action, pos.entry_size, new_sl, account=self.account)
-            new_stop.parentId = pos.bracket.get("parent_id", 0)
-            new_stop.transmit = True
-            trade = self.ib.placeOrder(contract, new_stop)
-            pos.bracket["stop_id"] = new_stop.orderId
+            if not stop_trade:
+                raise RuntimeError(f"IBKR 活动订单中找不到止损单 {stop_id}")
+
+            order = stop_trade.order
+            old_aux_price = getattr(order, "auxPrice", pos.stop_loss)
+            old_quantity = getattr(order, "totalQuantity", pos.entry_size)
+            order.auxPrice = new_sl
+            order.totalQuantity = pos.entry_size
+            order.transmit = True
+            contract = getattr(stop_trade, "contract", None) or Stock(pos.symbol, "SMART", "USD")
+            try:
+                updated_trade = self.ib.placeOrder(contract, order)
+            except Exception:
+                order.auxPrice = old_aux_price
+                order.totalQuantity = old_quantity
+                raise
+            status = getattr(getattr(updated_trade, "orderStatus", None), "status", "")
+            if status in {"Cancelled", "Inactive"}:
+                raise RuntimeError(f"IBKR 拒绝止损修改，订单状态 {status}")
             pos.stop_loss = new_sl
+            return True
         except Exception as e:
-            logger.warning(f"修改止损失败 {pos.symbol}: {e}")
+            self.paused = True
+            logger.critical(f"修改止损失败 {pos.symbol}: {e}")
+            self._notify(
+                f"🚨 [移动止损失败]\n{pos.symbol}: {e}\n"
+                "已暂停新开仓；原止损单未主动撤销，请立即登录 IBKR 核对。"
+            )
+            return False

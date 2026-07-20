@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from core.signals import BarData, ET, SignalEngine
 
@@ -65,6 +65,19 @@ class SignalTests(unittest.TestCase):
         early = ET.localize(datetime(2026, 11, 27, 12, 50))
         self.assertFalse(SignalEngine.is_entry_window(early))
         self.assertTrue(SignalEngine.is_force_exit_due(early))
+
+    def test_live_signal_bar_freshness_is_bounded(self):
+        now = ET.localize(datetime(2026, 7, 20, 10, 0))
+        fresh = make_bars(100, 0.1)
+        fresh[-1].time = now - timedelta(minutes=5)
+        stale = make_bars(100, 0.1)
+        stale[-1].time = now - timedelta(minutes=11)
+        future = make_bars(100, 0.1)
+        future[-1].time = now + timedelta(minutes=2)
+
+        self.assertTrue(self.engine._bars_are_fresh(fresh, now=now))
+        self.assertFalse(self.engine._bars_are_fresh(stale, now=now))
+        self.assertFalse(self.engine._bars_are_fresh(future, now=now))
 
 
 if __name__ == "__main__":

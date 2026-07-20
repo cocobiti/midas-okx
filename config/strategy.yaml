@@ -59,6 +59,7 @@ data:
   history_days: 30              # 多周期聚合所需历史天数
   bar_size: "5 mins"            # K 线粒度
   rth_only: true                # 仅常规交易时段
+  max_signal_bar_age_seconds: 600  # 实盘信号 K 线最多允许落后 10 分钟
 
 # ─── 执行 ───
 execution:
@@ -88,7 +89,7 @@ schedule:
 llm:
   mimo_model: "mimo-v2.5"
   deepseek_model: "deepseek-v4-pro"
-  gemini_model: "gemini-2.0-flash-lite"
+  gemini_model: "gemini-3.1-flash-lite"
   gemini_daily_limit: 500
   timeout_default: 15
 

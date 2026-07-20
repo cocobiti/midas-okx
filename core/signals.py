@@ -1,8 +1,8 @@
 """
 5 层策略信号引擎 v4
-数据: Twelve Data (免费 800次/天, 5min K线)
+数据: Yahoo Finance 5 分钟 K 线（实盘强制校验最新 K 线时间）
 策略: 趋势 + 均值回归 + 流动性 + 多时间框架 + 新闻情感
-时区: 美东 (UTC-4)
+时区: America/New_York（自动处理夏令时）
 """
 
 import time
@@ -105,7 +105,7 @@ class BarData:
 class SignalEngine:
     """Strategy signal engine v4"""
 
-    def __init__(self, ib, config: dict):
+    def __init__(self, ib, config: dict, require_fresh_bars: bool = False):
         self.ib = ib
         self.config = config
         default_weights = {
@@ -125,6 +125,10 @@ class SignalEngine:
         data_config = config.get("data", {})
         self.warmup_bars = data_config.get("warmup_bars", config.get("warmup_bars", 50))
         self.history_days = data_config.get("history_days", config.get("history_days", 5))
+        self.require_fresh_bars = require_fresh_bars
+        self.max_signal_bar_age_seconds = float(
+            data_config.get("max_signal_bar_age_seconds", 600)
+        )
         self._data_ready: Dict[str, bool] = {}
         self._news_bias: Dict[str, float] = {}
         self._last_eval: Dict[str, float] = {}
@@ -271,8 +275,6 @@ class SignalEngine:
         ready = 0
         for symbol in self.watched:
             bars = all_bars.get(symbol)
-            if not bars:
-                bars = self._get_bars_from_ib(symbol, self.warmup_bars)
             if bars and len(bars) >= self.warmup_bars:
                 self._data_ready[symbol] = True
                 ready += 1
@@ -300,6 +302,9 @@ class SignalEngine:
         if not bars or len(bars) < max(50, self.warmup_bars):
             return {"symbol": symbol, "score": 0.0, "buy_signal": False,
                     "message": "insufficient data", "layers": {}}
+        if self.require_fresh_bars and not self._bars_are_fresh(bars, now=now):
+            return {"symbol": symbol, "score": 0.0, "buy_signal": False,
+                    "message": "stale signal bars", "layers": {}}
 
         l1 = self._trend_score(bars)
         l2 = self._mean_rev_score(bars)
@@ -466,9 +471,20 @@ class SignalEngine:
             _note_yf_failure(e)
             return []
 
-    def _get_bars_from_ib(self, symbol: str, count: int) -> list:
-        # 已弃用，保留存根
-        return []
+    def _bars_are_fresh(self, bars: list, now: Optional[datetime] = None) -> bool:
+        """Reject stale/future Yahoo bars before a live trading decision."""
+        if not bars:
+            return False
+        bar_time = getattr(bars[-1], "time", None)
+        if not isinstance(bar_time, datetime):
+            return False
+        if bar_time.tzinfo is None:
+            bar_time = ET.localize(bar_time)
+        current = now or self.et_now()
+        if current.tzinfo is None:
+            current = ET.localize(current)
+        age = (current.astimezone(timezone.utc) - bar_time.astimezone(timezone.utc)).total_seconds()
+        return -60 <= age <= self.max_signal_bar_age_seconds
 
     @staticmethod
     def load_history(symbol: str, days: int = 30) -> list:

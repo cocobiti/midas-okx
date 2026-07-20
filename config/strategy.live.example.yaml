@@ -48,7 +48,7 @@ risk:
   max_daily_loss_pct: 0.0025
   max_daily_loss_usd: 100
   max_daily_order_count: 5
-  max_concurrent_positions: 1
+  max_concurrent_positions: 3
   stop_loss_pct: 0.005
   take_profit_pct: 0.010
 
@@ -58,6 +58,7 @@ data:
   history_days: 30
   bar_size: "5 mins"
   rth_only: true
+  max_signal_bar_age_seconds: 600
 
 execution:
   liquidate_on_shutdown: false
@@ -83,7 +84,7 @@ schedule:
 llm:
   mimo_model: "mimo-v2.5"
   deepseek_model: "deepseek-v4-pro"
-  gemini_model: "gemini-2.0-flash-lite"
+  gemini_model: "gemini-3.1-flash-lite"
   gemini_daily_limit: 500
   timeout_default: 15
 

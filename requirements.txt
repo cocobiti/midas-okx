@@ -20,6 +20,7 @@ python-telegram-bot>=20.0
 # 数据
 numpy>=1.24.0
 pytz>=2024.1
+yfinance>=0.2.54
 
 # RAG 经验库
 chromadb>=0.4.0

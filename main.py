@@ -21,7 +21,7 @@ import signal
 import asyncio
 import logging
 import time
-from datetime import datetime, time as dtime
+from datetime import datetime, time as dtime, timezone
 from pathlib import Path
 
 # 项目根目录
@@ -35,7 +35,7 @@ asyncio.set_event_loop(_loop)
 
 from ib_insync import IB
 
-from core.signals import SignalEngine
+from core.signals import ET, SignalEngine
 from core.trader import DayTrader
 from core.safety import load_runtime_safety, masked_account, validate_runtime_safety
 from core.tasks import BackgroundTaskManager
@@ -74,7 +74,7 @@ except Exception:
         "account": "",
         "max_position_pct": 0.01,
         "max_daily_loss_pct": 0.03,
-        "max_concurrent_positions": 2,
+        "max_concurrent_positions": 3,
         "warmup_bars": 50,
     }
 
@@ -93,10 +93,18 @@ def market_data_type_label(value: int) -> str:
     }.get(value, f"未知类型 {value}")
 
 
+def new_york_date(now: datetime | None = None) -> str:
+    """Return the NYSE business date independently of the server timezone."""
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(ET).strftime("%Y-%m-%d")
+
+
 # ─── 全局状态 ───
 class AppState:
     def __init__(self):
-        self.started_at = datetime.now()
+        self.started_at = datetime.now(timezone.utc)
         self.ib = IB()
         self.signals: SignalEngine = None
         self.trader: DayTrader = None
@@ -265,7 +273,11 @@ async def init_core():
     state.on_ib_connected = on_connected
 
     # 初始化各组件
-    state.signals = SignalEngine(state.ib, CONFIG)
+    state.signals = SignalEngine(
+        state.ib,
+        CONFIG,
+        require_fresh_bars=RUNTIME.is_live,
+    )
     state.trader = DayTrader(
         state.ib,
         CONFIG["account"],
@@ -346,7 +358,7 @@ async def _fetch_and_score(symbols: list):
                 news_summaries[sym] = "无最新新闻"
                 
         prompt = (
-            f"今天日期 {datetime.now().strftime('%Y-%m-%d')}。\n"
+            f"今天日期 {new_york_date()}。\n"
             f"请分析以下美股品种的短期情绪 bias (0-1分)，0=强烈看空，1=强烈看多。\n"
             f"近期新闻提示：\n"
         )
@@ -439,7 +451,7 @@ async def job_intraday_scan():
             state.experience.record_trade({
                 "symbol": sym,
                 "direction": "long",
-                "entry_time": datetime.now().isoformat(),
+                "entry_time": state.signals.et_now().isoformat(),
                 "entry_price": 0,
                 "reason": scene_text,
                 "scene_vector": scene_text,
@@ -476,7 +488,7 @@ async def job_daily_review():
     
     # 记录当日总盈亏；佣金报告若异常延迟，盘后按已收到金额完成归档。
     state.trader.flush_pending_commissions(force=True)
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = new_york_date()
     pnl = state.trader.reconcile_daily_pnl()
     summary = state.experience.get_pnl_summary(days=1)
     win_rate_str = summary.get("win_rate", "0%").strip('%')
@@ -940,7 +952,7 @@ async def main():
     print("DEBUG: 进入主循环", flush=True)
     # 保持主循环运行
     logger.info("Midas 运行中，按 Ctrl+C 退出")
-    _last_reset_date = datetime.now().strftime('%Y-%m-%d')
+    _last_reset_date = new_york_date()
     try:
         while not state.shutting_down:
             try:
@@ -972,7 +984,7 @@ async def main():
                     logger.error(f"重连失败: {e}")
 
             # 检查是否需要日重置（用日期比较，确保每天恰好重置一次）
-            today = datetime.now().strftime('%Y-%m-%d')
+            today = new_york_date()
             if today != _last_reset_date:
                 _last_reset_date = today
                 state.trader.daily_pnl = 0.0

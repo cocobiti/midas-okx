@@ -32,6 +32,8 @@ class FakeIB:
         self.positionEvent = Event()
         self.commissionReportEvent = Event()
         self.orders = []
+        self.open_trades = []
+        self.cancelled_orders = []
 
     def isConnected(self):
         return True
@@ -40,14 +42,16 @@ class FakeIB:
         raise RuntimeError("unavailable")
 
     def placeOrder(self, contract, order):
-        order.orderId = len(self.orders) + 1
+        if not getattr(order, "orderId", 0):
+            order.orderId = len(self.orders) + 1
         self.orders.append(order)
         return FakeTrade(order)
 
     def openTrades(self):
-        return []
+        return self.open_trades
 
     def cancelOrder(self, order):
+        self.cancelled_orders.append(order)
         return None
 
     def positions(self):
@@ -146,6 +150,9 @@ class TraderTests(unittest.TestCase):
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
         pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
         self.trader.open_trades["AAPL"] = pos
+        stop_order = SimpleNamespace(orderId=11, totalQuantity=10, orderType="STP")
+        target_order = SimpleNamespace(orderId=12, totalQuantity=10, orderType="LMT")
+        self.ib.open_trades = [FakeTrade(stop_order), FakeTrade(target_order)]
         trade = FakeTrade(
             SimpleNamespace(orderId=10, totalQuantity=10),
             status="Cancelled",
@@ -157,6 +164,8 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(pos.entry_size, 3)
         self.assertEqual(pos.state, "ACTIVE")
         self.assertTrue(self.trader.paused)
+        self.assertEqual(stop_order.totalQuantity, 3)
+        self.assertEqual(target_order.totalQuantity, 3)
 
     def test_cancelled_child_does_not_invent_closed_position(self):
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
@@ -181,6 +190,27 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(self.trader.daily_pnl, 0)
         self.trader.flush_pending_commissions(force=True)
         self.assertEqual(self.trader.daily_pnl, 20)
+
+    def test_entry_notification_waits_for_actual_fill(self):
+        messages = []
+        self.trader.notifier = messages.append
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+        pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        self.trader.open_trades["AAPL"] = pos
+        trade = FakeTrade(
+            SimpleNamespace(orderId=10),
+            status="Filled",
+            filled=10,
+            avg_fill_price=100.25,
+        )
+        self.trader._on_order_status(trade)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("开仓已成交", messages[0])
+        self.assertIn("100.25", messages[0])
+
+        # Repeated broker status events must not duplicate the fill notification.
+        self.trader._on_order_status(trade)
+        self.assertEqual(len(messages), 1)
 
     def test_actual_entry_and_exit_commissions_reduce_net_pnl_once(self):
         pos = Position(
@@ -259,6 +289,47 @@ class TraderTests(unittest.TestCase):
         price, error = trader._execution_price("AAPL", "long")
         self.assertEqual(price, 0)
         self.assertIn("不是实时", error)
+
+    def test_modify_stop_updates_existing_order_without_cancelling(self):
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 104)
+        pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        stop_order = SimpleNamespace(
+            orderId=11,
+            auxPrice=99,
+            totalQuantity=10,
+            transmit=True,
+            orderType="STP",
+        )
+        self.ib.open_trades = [FakeTrade(stop_order)]
+
+        self.assertTrue(self.trader._modify_stop(pos, 100.5))
+        self.assertEqual(stop_order.orderId, 11)
+        self.assertEqual(stop_order.auxPrice, 100.5)
+        self.assertEqual(self.ib.cancelled_orders, [])
+
+    def test_short_position_gets_symmetric_trailing_stop(self):
+        class Ticker:
+            last = 97.0
+
+            @staticmethod
+            def marketPrice():
+                return 97.0
+
+        pos = Position("AAPL", "short", 100, datetime.now(), 10, 102, 96)
+        pos.atr_value = 1.0
+        pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        self.trader.open_trades["AAPL"] = pos
+        self.ib.current_ticker = Ticker()
+        changes = []
+
+        def record_change(position, new_stop):
+            changes.append(new_stop)
+            position.stop_loss = new_stop
+            return True
+
+        self.trader._modify_stop = record_change
+        self.trader.update_trailing_stops()
+        self.assertEqual(changes, [99.0])
 
 
 if __name__ == "__main__":

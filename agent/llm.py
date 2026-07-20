@@ -4,7 +4,7 @@ LLM 多模型封装 v2
 模型分工：
 - MiMo V2.5 (mimo-v2): 日常对话、意图理解，支持 function calling
 - DeepSeek V4 Pro: 盘后复盘分析、深度推理
-- Gemini 2.0 Flash Lite: 辅助信号判断
+- Gemini 3.1 Flash Lite: 辅助信号判断
 
 降级策略：
 - MiMo → DeepSeek → 返回错误信息
@@ -12,7 +12,8 @@ LLM 多模型封装 v2
 """
 
 import os
-import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from openai import OpenAI
 from dotenv import load_dotenv
 import json
@@ -26,10 +27,14 @@ class GeminiRateGuard:
     def __init__(self, daily_limit=500):
         self.daily_limit = daily_limit
         self.count = 0
-        self.reset_date = time.strftime("%Y-%m-%d")
+        self.reset_date = self._new_york_date()
+
+    @staticmethod
+    def _new_york_date() -> str:
+        return datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
 
     def check(self) -> bool:
-        today = time.strftime("%Y-%m-%d")
+        today = self._new_york_date()
         if today != self.reset_date:
             self.count = 0
             self.reset_date = today
@@ -55,7 +60,7 @@ class LLM:
         # DeepSeek
         self.deepseek = OpenAI(
             api_key=os.getenv("DEEPSEEK_API_KEY"),
-            base_url="https://api.deepseek.com/v1",
+            base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1"),
         )
         self.ds_model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
         self.ds_analyze_model = os.getenv("DEEPSEEK_ANALYZE_MODEL", "deepseek-v4-pro")
@@ -63,7 +68,10 @@ class LLM:
         # Gemini
         self.gemini = OpenAI(
             api_key=os.getenv("GEMINI_API_KEY"),
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            base_url=os.getenv(
+                "GEMINI_BASE_URL",
+                "https://generativelanguage.googleapis.com/v1beta/openai/",
+            ),
         )
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
