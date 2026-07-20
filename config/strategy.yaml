@@ -97,4 +97,6 @@ telegram:
 backtest:
   initial_capital: 100000
   slippage: 0.0005       # 5bps
-  commission: 0.00002    # 2bps
+  commission_per_share: 0.0035       # IBKR Pro Tiered 低成交量档估算
+  min_commission_per_order: 0.35     # 每个开仓/平仓订单的最低佣金
+  third_party_fee_rate: 0.00002      # 交易所/监管费用保守估算

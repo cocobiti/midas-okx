@@ -26,6 +26,8 @@ class TradeRecord:
     exit_time: Optional[datetime] = None
     exit_price: float = 0.0
     pnl: float = 0.0
+    gross_pnl: float = 0.0
+    commission: float = 0.0
     pnl_pct: float = 0.0
     stop_loss: float = 0.0
     take_profit: float = 0.0
@@ -65,13 +67,24 @@ class Backtester:
     """回测引擎 v2"""
 
     SLIPPAGE = 0.0005       # 5bps 滑点
-    COMMISSION = 0.00002    # 2bps 佣金
+    COMMISSION_PER_SHARE = 0.0035
+    MIN_COMMISSION_PER_ORDER = 0.35
+    THIRD_PARTY_FEE_RATE = 0.00002
 
-    def __init__(self, initial_capital: float = 100000.0):
+    def __init__(
+        self,
+        initial_capital: float = 100000.0,
+        commission_per_share: float = COMMISSION_PER_SHARE,
+        min_commission_per_order: float = MIN_COMMISSION_PER_ORDER,
+        third_party_fee_rate: float = THIRD_PARTY_FEE_RATE,
+    ):
         self.initial_capital = initial_capital
         self.capital = initial_capital
         self.position: Optional[TradeRecord] = None
         self.records: List[TradeRecord] = []
+        self.commission_per_share = commission_per_share
+        self.min_commission_per_order = min_commission_per_order
+        self.third_party_fee_rate = third_party_fee_rate
         self.signal_engine = SignalEngine(None, {
             "symbols": [],
             "data": {"warmup_bars": 50},
@@ -176,18 +189,32 @@ class Backtester:
         exit_price = bar.close * (1 - self.SLIPPAGE)
         shares = max(10, int(self.capital * 0.01 / self.position.entry_price))
         gross_pnl = (exit_price - self.position.entry_price) * shares
-        commission = (self.position.entry_price + exit_price) * shares * self.COMMISSION
+        commission = self._estimated_order_cost(self.position.entry_price, shares) \
+            + self._estimated_order_cost(exit_price, shares)
         pnl = gross_pnl - commission
-        pnl_pct = (exit_price - self.position.entry_price) / self.position.entry_price
+        notional = self.position.entry_price * shares
+        pnl_pct = pnl / notional if notional else 0.0
 
         self.position.exit_time = bar.time
         self.position.exit_price = exit_price
+        self.position.gross_pnl = gross_pnl
+        self.position.commission = commission
         self.position.pnl = pnl
         self.position.pnl_pct = pnl_pct
 
         self.capital += pnl
         self.records.append(self.position)
         self.position = None
+
+    def _estimated_order_cost(self, price: float, shares: int) -> float:
+        """Approximate IBKR Pro Tiered costs including the per-order minimum."""
+        notional = max(0.0, price * shares)
+        broker_commission = max(
+            self.min_commission_per_order,
+            shares * self.commission_per_share,
+        )
+        broker_commission = min(broker_commission, notional * 0.01)
+        return broker_commission + notional * self.third_party_fee_rate
 
     def _check_exit(self, bar: BarData):
         if not self.position:

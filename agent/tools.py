@@ -296,7 +296,7 @@ class ToolExecutor:
             return "交易引擎未初始化"
         effective = self.trader.reconcile_daily_pnl()
         return (
-            f"今日本地已实现盈亏: ${self.trader.daily_pnl:.2f}\n"
+            f"今日本地已实现净盈亏: ${self.trader.daily_pnl:.2f}\n"
             f"IBKR/本地有效日内盈亏: ${effective:.2f}\n"
             f"今日初始资金: ${self.trader.daily_start_balance:.2f}"
         )

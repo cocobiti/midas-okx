@@ -52,6 +52,19 @@ class Position:
     trailing_activated: bool = False
     state: str = "PENDING_ENTRY"
     protection_alerted: bool = False
+    entry_commission: float = 0.0
+    entry_commission_complete: bool = False
+
+
+@dataclass
+class PendingExit:
+    position: Position
+    order_id: int
+    exit_price: float
+    shares: float
+    gross_pnl: float
+    trade: Trade
+    created_at: float = field(default_factory=time.monotonic)
 
 
 class DayTrader:
@@ -112,11 +125,15 @@ class DayTrader:
         self.daily_order_count = 0
         self._preheated = False
         self._preheat_data_count = 0
+        self._order_commissions: Dict[int, float] = {}
+        self._seen_commission_exec_ids = set()
+        self._pending_exits: Dict[int, PendingExit] = {}
         self.experience = None  # ExperienceDB（外部注入）
 
         # 事件回调注册
         self.ib.orderStatusEvent += self._on_order_status
         self.ib.positionEvent += self._on_position_update
+        self.ib.commissionReportEvent += self._on_commission_report
 
     # ─── 预热 ───
     def preheat(self, timeout: int = 180, should_stop=None) -> bool:
@@ -238,6 +255,9 @@ class DayTrader:
             pos.current_price = avg_price
             pos.entry_size = int(filled)
             pos.state = "ACTIVE"
+            if self._commission_reports_complete(trade):
+                pos.entry_commission = self._order_commissions.get(order_id, 0.0)
+                pos.entry_commission_complete = True
             logger.info(
                 f"[入场成交] {symbol} {pos.direction.upper()} @ {avg_price:.2f} | "
                 f"{pos.entry_size} 股"
@@ -253,33 +273,141 @@ class DayTrader:
         else:
             pnl = (pos.entry_price - avg_price) * filled
 
-        pnl_flag = "TP" if pnl > 0 else "SL"
-        self.daily_pnl += pnl
-
-        # 记录到经验库
-        self._record_exit(pos, avg_price, pnl)
-
-        # 从活跃持仓中移除
+        # 经纪商的佣金报告通常晚于 Filled 状态到达。先移出活跃持仓，
+        # 等 commissionReport 后再用净盈亏完成记录和通知。
+        self._pending_exits[order_id] = PendingExit(
+            position=pos,
+            order_id=order_id,
+            exit_price=avg_price,
+            shares=filled,
+            gross_pnl=pnl,
+            trade=trade,
+        )
         del self.open_trades[symbol]
+        self._try_finalize_exit(order_id)
 
-        # IB bracket 的 parentId 关联会自动取消对手腿，无需手动取消
+    def _on_commission_report(self, trade, fill, report):
+        """Accumulate IBKR execution commissions and finalize net PnL once complete."""
+        execution = getattr(fill, "execution", None)
+        exec_id = getattr(execution, "execId", "") or getattr(report, "execId", "")
+        if exec_id and exec_id in self._seen_commission_exec_ids:
+            return
+
+        try:
+            commission = float(getattr(report, "commission", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            logger.warning("IBKR 返回无法解析的佣金报告: %r", report)
+            return
+        if not math.isfinite(commission) or abs(commission) > 1_000_000:
+            logger.warning("IBKR 返回非有限佣金: %r", commission)
+            return
+
+        order = getattr(trade, "order", None)
+        order_id = int(
+            getattr(execution, "orderId", 0)
+            or getattr(order, "orderId", 0)
+            or 0
+        )
+        if not order_id:
+            logger.warning("佣金报告缺少 orderId，无法归集: %r", report)
+            return
+        if exec_id:
+            self._seen_commission_exec_ids.add(exec_id)
+        self._order_commissions[order_id] = (
+            self._order_commissions.get(order_id, 0.0) + commission
+        )
+
+        for pos in self.open_trades.values():
+            if (pos.bracket or {}).get("parent_id") == order_id:
+                pos.entry_commission = self._order_commissions[order_id]
+                pos.entry_commission_complete = self._commission_reports_complete(trade)
+                break
+        for pending in self._pending_exits.values():
+            if (pending.position.bracket or {}).get("parent_id") == order_id:
+                pending.position.entry_commission = self._order_commissions[order_id]
+                pending.position.entry_commission_complete = self._commission_reports_complete(trade)
+
+        if order_id in self._pending_exits:
+            self._try_finalize_exit(order_id)
+
+    def _commission_reports_complete(self, trade: Trade) -> bool:
+        fills = list(getattr(trade, "fills", []) or [])
+        if not fills:
+            return False
+        exec_ids = {
+            getattr(getattr(fill, "execution", None), "execId", "")
+            for fill in fills
+        }
+        exec_ids.discard("")
+        return bool(exec_ids) and exec_ids.issubset(self._seen_commission_exec_ids)
+
+    def _try_finalize_exit(self, order_id: int, force: bool = False) -> bool:
+        pending = self._pending_exits.get(order_id)
+        if not pending:
+            return False
+        exit_commission_complete = self._commission_reports_complete(pending.trade)
+        entry_ready = pending.position.entry_commission_complete \
+            or (pending.position.bracket or {}).get("parent_id", 0) == 0
+        if not force and (not exit_commission_complete or not entry_ready):
+            return False
+
+        exit_commission = self._order_commissions.get(order_id, 0.0)
+        total_commission = pending.position.entry_commission + exit_commission
+        net_pnl = pending.gross_pnl - total_commission
+        pos = pending.position
+        bracket = pos.bracket or {}
+        if order_id == bracket.get("tp_id"):
+            exit_label = "TP"
+        elif order_id == bracket.get("stop_id"):
+            exit_label = "SL"
+        else:
+            exit_label = "手动/风控"
+        self.daily_pnl += net_pnl
+        self._record_exit(
+            pos,
+            pending.exit_price,
+            net_pnl,
+            gross_pnl=pending.gross_pnl,
+            commission=total_commission,
+        )
+        del self._pending_exits[order_id]
 
         logger.info(
-            f"[{pnl_flag}] {symbol} 平仓 @ {avg_price:.2f} | "
-            f"PnL ${pnl:+.2f} | 日内 ${self.daily_pnl:+.2f}"
+            "[%s] %s 平仓 @ %.2f | 毛盈亏 $%+.2f | 佣金 $%.2f | 净盈亏 $%+.2f | 日内 $%+.2f",
+            exit_label,
+            pos.symbol,
+            pending.exit_price,
+            pending.gross_pnl,
+            total_commission,
+            net_pnl,
+            self.daily_pnl,
         )
-        
-        emoji = "🟩" if pnl > 0 else "🟥"
+        emoji = "🟩" if net_pnl > 0 else "🟥"
+        commission_incomplete = not exit_commission_complete or not entry_ready
+        suffix = "（佣金报告超时，按已收到金额结算）" if force and commission_incomplete else ""
         self._notify(
             f"🔔 [交易通知]\n"
             f"━━━━━━━━━━━━━━\n"
-            f"[平仓 - {pnl_flag}触发] {symbol} {pos.direction.upper()}\n"
-            f"平仓价格：${avg_price:.2f}\n"
-            f"盈亏金额：{pnl:+.2f} {emoji}\n"
-            f"日内累计：{self.daily_pnl:+.2f}\n"
+            f"[平仓 - {exit_label}] {pos.symbol} {pos.direction.upper()}\n"
+            f"平仓价格：${pending.exit_price:.2f}\n"
+            f"毛盈亏：${pending.gross_pnl:+.2f}\n"
+            f"实际佣金：${total_commission:.2f}{suffix}\n"
+            f"净盈亏：${net_pnl:+.2f} {emoji}\n"
+            f"本地日内净盈亏：${self.daily_pnl:+.2f}\n"
             f"━━━━━━━━━━━━━━\n"
             f"机器人状态：持续监控中 🚀"
         )
+        return True
+
+    def flush_pending_commissions(self, max_wait: float = 15.0, force: bool = False) -> int:
+        """Finalize exits after a bounded commission-report wait; used by scans/shutdown."""
+        finalized = 0
+        now = time.monotonic()
+        for order_id, pending in list(self._pending_exits.items()):
+            expired = now - pending.created_at >= max_wait
+            if self._try_finalize_exit(order_id, force=force or expired):
+                finalized += 1
+        return finalized
 
     def _on_position_update(self, position):
         """持仓更新回调"""
@@ -721,7 +849,14 @@ class DayTrader:
             logger.warning(f"获取账户余额失败: {e}")
         return 0.0  # 绝对不能默认 100000 兜底
 
-    def _record_exit(self, pos: Position, exit_price: float, pnl: float):
+    def _record_exit(
+        self,
+        pos: Position,
+        exit_price: float,
+        pnl: float,
+        gross_pnl: Optional[float] = None,
+        commission: float = 0.0,
+    ):
         """记录平仓到经验库"""
         if not self.experience:
             return
@@ -736,15 +871,22 @@ class DayTrader:
                 "exit_time": datetime.now().isoformat(),
                 "exit_price": exit_price,
                 "pnl": round(pnl, 2),
+                "gross_pnl": round(gross_pnl if gross_pnl is not None else pnl, 2),
+                "commission": round(commission, 4),
                 "pnl_pct": pnl_pct,
                 "reason": pos.reason,
-                "scene_vector": f"{pos.symbol} {pos.direction} entry={pos.entry_price:.2f} exit={exit_price:.2f} pnl={pnl:+.2f}",
+                "scene_vector": (
+                    f"{pos.symbol} {pos.direction} entry={pos.entry_price:.2f} "
+                    f"exit={exit_price:.2f} gross={gross_pnl if gross_pnl is not None else pnl:+.2f} "
+                    f"commission={commission:.2f} net={pnl:+.2f}"
+                ),
             })
         except Exception as e:
             logger.warning(f"记录平仓失败: {e}")
 
     def check_daily_stop(self) -> bool:
         """检查是否需要日停"""
+        self.flush_pending_commissions()
         self.verify_protective_orders()
         if self.daily_start_balance <= 0:
             self.daily_start_balance = self._get_balance()
@@ -829,6 +971,7 @@ class DayTrader:
                     reason="从 IB 同步恢复",
                     current_price=avg_cost,
                     atr_value=atr,
+                    entry_commission_complete=True,
                 )
                 self.open_trades[sym] = pos
                 # A restart must never silently pretend that a reconstructed

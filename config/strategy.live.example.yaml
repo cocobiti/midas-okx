@@ -89,4 +89,6 @@ telegram:
 backtest:
   initial_capital: 100000
   slippage: 0.0005
-  commission: 0.00002
+  commission_per_share: 0.0035
+  min_commission_per_order: 0.35
+  third_party_fee_rate: 0.00002

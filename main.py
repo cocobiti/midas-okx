@@ -449,7 +449,8 @@ async def job_daily_review():
     if not state.prepared:
         return
     
-    # 记录当日总盈亏
+    # 记录当日总盈亏；佣金报告若异常延迟，盘后按已收到金额完成归档。
+    state.trader.flush_pending_commissions(force=True)
     today = datetime.now().strftime('%Y-%m-%d')
     pnl = state.trader.reconcile_daily_pnl()
     summary = state.experience.get_pnl_summary(days=1)
@@ -726,6 +727,8 @@ async def shutdown():
         return
     state.shutting_down = True
     logger.info("正在关闭 Midas...")
+    if state.trader:
+        state.trader.flush_pending_commissions(force=True)
     if state.trader and state.trader.open_trades:
         logger.warning("退出时保留现有 broker 订单与持仓（不自动强平）")
 
@@ -836,6 +839,8 @@ async def main():
             if state.shutting_down:
                 break
             update_heartbeat()
+            if state.trader:
+                state.trader.flush_pending_commissions()
             
             # 自动重连检查
             if state.prepared and not state.ib.isConnected():

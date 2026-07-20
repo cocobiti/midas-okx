@@ -23,12 +23,14 @@ class FakeTrade:
             filled=filled,
             avgFillPrice=avg_fill_price,
         )
+        self.fills = []
 
 
 class FakeIB:
     def __init__(self):
         self.orderStatusEvent = Event()
         self.positionEvent = Event()
+        self.commissionReportEvent = Event()
         self.orders = []
 
     def isConnected(self):
@@ -140,7 +142,37 @@ class TraderTests(unittest.TestCase):
         )
         self.trader._on_order_status(trade)
         self.assertNotIn("AAPL", self.trader.open_trades)
+        self.assertEqual(self.trader.daily_pnl, 0)
+        self.trader.flush_pending_commissions(force=True)
         self.assertEqual(self.trader.daily_pnl, 20)
+
+    def test_actual_entry_and_exit_commissions_reduce_net_pnl_once(self):
+        pos = Position(
+            "AAPL", "long", 100, datetime.now(), 10, 99, 102,
+            entry_commission=0.35,
+            entry_commission_complete=True,
+        )
+        pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        self.trader.open_trades["AAPL"] = pos
+        trade = FakeTrade(
+            SimpleNamespace(orderId=12),
+            status="Filled",
+            filled=10,
+            avg_fill_price=102,
+        )
+        fill = SimpleNamespace(execution=SimpleNamespace(orderId=12, execId="EXIT-1"))
+        trade.fills = [fill]
+        self.trader._on_order_status(trade)
+        self.assertEqual(self.trader.daily_pnl, 0)
+
+        report = SimpleNamespace(execId="EXIT-1", commission=0.35, currency="USD")
+        self.trader._on_commission_report(trade, fill, report)
+        self.assertAlmostEqual(self.trader.daily_pnl, 19.30)
+        self.assertEqual(self.trader._pending_exits, {})
+
+        # Duplicate events must never double charge or double book the exit.
+        self.trader._on_commission_report(trade, fill, report)
+        self.assertAlmostEqual(self.trader.daily_pnl, 19.30)
 
     def test_notifier_is_dispatched_synchronously(self):
         messages = []

@@ -85,4 +85,6 @@ LIVE_TRADING_ACK=I_UNDERSTAND_LIVE_TRADING
 4. 正式小额试运行时把 IBC `ReadOnlyApi` 与 `IBKR_READONLY` 都改为 `no/false`。实盘模板默认限制为单仓、单笔/总敞口 500 美元、每日最多 5 次开仓，并以 0.25% 或 100 美元中更严格者触发熔断。
 5. 每个交易日仍必须从白名单 Telegram 会话人工启动。行情不是实时、报价超过 15 秒、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
 
+成交后通过 IBKR `commissionReport` 归集开仓与平仓的实际佣金。Telegram 平仓通知、经验库、胜率和本地日内盈亏均使用净盈亏；若佣金报告超过 15 秒仍未到达，会明确标记并按已收到的金额暂时归档，账户级 IBKR Daily PnL 继续作为最终风控对账。回测默认按 IBKR Pro Tiered 的每股费率、每单最低 0.35 美元和第三方费用估算，避免小额订单被旧的固定 bps 模型低估成本。
+
 实盘与模拟盘不要共用同一用户名并发争用行情。切换前备份 `/home/ubuntu/ibc/config.ini` 与 `/opt/midas/.env`；不要把任何真实凭据或 `strategy.live.yaml` 提交到仓库。

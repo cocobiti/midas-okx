@@ -294,15 +294,17 @@ class AgentRouter:
             return "经验库未初始化"
 
         import sqlite3
+        from contextlib import closing
         summary = self.experience.get_pnl_summary(days=1)
         if summary["total_trades"] == 0:
             return "今天没有成交。"
 
-        with sqlite3.connect(self.experience.db_path) as conn:
+        with closing(sqlite3.connect(self.experience.db_path)) as conn:
             rows = conn.execute(
-                "SELECT * FROM trades WHERE status='closed' AND exit_time >= date('now') ORDER BY exit_time"
+                "SELECT * FROM trades WHERE exit_time IS NOT NULL "
+                "AND pnl IS NOT NULL AND exit_time >= date('now') ORDER BY exit_time"
             ).fetchall()
-            col_names = [d[0] for d in conn.execute("PRAGMA table_info(trades)")]
+            col_names = [d[1] for d in conn.execute("PRAGMA table_info(trades)")]
             trades = [dict(zip(col_names, r)) for r in rows]
 
         trade_text = ""
@@ -310,14 +312,16 @@ class AgentRouter:
             trade_text += (
                 f"- {t['symbol']} {t['direction']} "
                 f"入场{t['entry_price']} 出场{t['exit_price']} "
-                f"盈亏${t.get('pnl', 0):.2f}\n"
+                f"毛盈亏${t.get('gross_pnl', t.get('pnl', 0)):.2f} "
+                f"佣金${t.get('commission', 0):.2f} "
+                f"净盈亏${t.get('pnl', 0):.2f}\n"
             )
 
         prompt = (
             f"## 今日交易复盘\n\n"
             f"总成交 {summary['total_trades']} 笔, "
             f"胜{summary['wins']}/负{summary['losses']}, "
-            f"胜率{summary['win_rate']}%, 盈亏${summary['total_pnl']}\n\n"
+            f"胜率{summary['win_rate']}, 净盈亏${summary['total_pnl']}\n\n"
             f"{trade_text}\n"
             f"分析: 1)盈亏原因 2)策略表现 3)明日建议 4)权重调整建议。200字内。"
         )

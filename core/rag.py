@@ -9,6 +9,7 @@ RAG 经验库 v2
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict
 
@@ -44,7 +45,7 @@ class ExperienceDB:
 
     # ─── SQLite 存储 ───
     def _init_sqlite(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS trades (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +55,8 @@ class ExperienceDB:
                     entry_price REAL,
                     exit_time TEXT,
                     exit_price REAL,
+                    gross_pnl REAL,
+                    commission REAL DEFAULT 0,
                     pnl REAL,
                     pnl_pct REAL,
                     reason TEXT,
@@ -61,6 +64,13 @@ class ExperienceDB:
                     scene_vector TEXT
                 )
             """)
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(trades)").fetchall()
+            }
+            if "gross_pnl" not in columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN gross_pnl REAL")
+            if "commission" not in columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN commission REAL DEFAULT 0")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS strategy_weights (
                     date TEXT PRIMARY KEY,
@@ -79,18 +89,21 @@ class ExperienceDB:
 
     def record_trade(self, trade: dict):
         """记录一笔交易"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """INSERT INTO trades 
-                (symbol, direction, entry_time, entry_price, exit_time, exit_price, pnl, pnl_pct, reason, scene_vector)
-                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (symbol, direction, entry_time, entry_price, exit_time, exit_price,
+                 gross_pnl, commission, pnl, pnl_pct, reason, scene_vector)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     trade.get("symbol"),
                     trade.get("direction"),
                     trade.get("entry_time", datetime.now().isoformat()),
                     trade.get("entry_price"),
-                    trade.get("exit_time", datetime.now().isoformat()),
+                    trade.get("exit_time"),
                     trade.get("exit_price"),
+                    trade.get("gross_pnl", trade.get("pnl")),
+                    trade.get("commission", 0),
                     trade.get("pnl"),
                     trade.get("pnl_pct"),
                     trade.get("reason", ""),
@@ -113,7 +126,7 @@ class ExperienceDB:
 
     def record_daily_pnl(self, date_str: str, pnl: float, total_trades: int, win_rate: float):
         """记录当天的总盈亏，供周报月报使用"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO daily_pnl (date, pnl, total_trades, win_rate)
                    VALUES (?, ?, ?, ?)""",
@@ -182,11 +195,11 @@ class ExperienceDB:
     def get_pnl_summary(self, days: int = 1) -> dict:
         """获取 PnL 汇总"""
         since = (datetime.now() - timedelta(days=days)).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
-                "SELECT * FROM trades WHERE exit_time >= ?", (since,)
+                "SELECT * FROM trades WHERE exit_time >= ? AND pnl IS NOT NULL", (since,)
             ).fetchall()
-            col_names = [d[0] for d in conn.execute("PRAGMA table_info(trades)")]
+            col_names = [d[1] for d in conn.execute("PRAGMA table_info(trades)")]
             trades = [dict(zip(col_names, r)) for r in rows]
 
         wins = [t for t in trades if t.get("pnl", 0) > 0]
@@ -206,7 +219,7 @@ class ExperienceDB:
 
     def get_strategy_weights_stats(self) -> dict:
         """获取各层策略的统计表现，返回权重调整建议"""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute("SELECT reason, pnl FROM trades").fetchall()
 
         layer_pnl = {
