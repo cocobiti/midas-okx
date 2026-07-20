@@ -233,6 +233,12 @@ class TraderTests(unittest.TestCase):
         self.ib.current_ticker = SimpleNamespace(last=100.0)
         self.assertTrue(self.trader.preheat(timeout=1))
 
+    def test_async_preheat_finishes_on_event_loop(self):
+        self.trader.EXPECTED_PREHEAT_SYMBOLS = 1
+        self.trader.PREHEAT_MIN_SECONDS = 0
+        self.ib.current_ticker = SimpleNamespace(last=100.0)
+        self.assertTrue(asyncio.run(self.trader.preheat_async(timeout=1)))
+
     def test_readonly_runtime_cannot_enable_trading(self):
         runtime = RuntimeSafety("live", 4001, True, "U123", True)
         trader = DayTrader(self.ib, "U123", FakeSignals(), {"risk": {}}, runtime=runtime)

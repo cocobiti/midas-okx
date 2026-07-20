@@ -11,6 +11,7 @@
 """
 
 import time
+import asyncio
 import logging
 import threading
 from datetime import datetime, time as dtime, timezone
@@ -147,6 +148,35 @@ class DayTrader:
         self.ib.commissionReportEvent += self._on_commission_report
 
     # ─── 预热 ───
+    def _start_preheat_subscriptions(self) -> list:
+        contracts = []
+        for sym in self.signals.get_watched_symbols():
+            contract = Stock(sym, "SMART", "USD")
+            contracts.append(contract)
+            try:
+                self.ib.reqMktData(contract, "", False, False)
+            except Exception as exc:
+                logger.warning("订阅 %s 预热行情失败: %s", sym, exc)
+        return contracts
+
+    def _preheat_ready_count_for(self, contracts: list) -> int:
+        ready = 0
+        for contract in contracts:
+            try:
+                ticker = self.ib.ticker(contract)
+                values = (
+                    getattr(ticker, "last", 0),
+                    getattr(ticker, "bid", 0),
+                    getattr(ticker, "ask", 0),
+                    getattr(ticker, "close", 0),
+                ) if ticker else ()
+                if any(self._positive_number(value) for value in values):
+                    ready += 1
+            except Exception:
+                pass
+        self._preheat_data_count = ready
+        return ready
+
     def preheat(self, timeout: int = 180, should_stop=None) -> bool:
         """
         启动预热：等待 IB 数据链路稳定 + 至少 N 个品种有数据
@@ -155,43 +185,45 @@ class DayTrader:
         if self._preheated:
             return True
 
-        ticker_list = self.signals.get_watched_symbols()
-        if not ticker_list:
+        contracts = self._start_preheat_subscriptions()
+        if not contracts:
             return False
-
-        start = time.time()
-
-        # 订阅市场数据
-        contracts = []
-        for sym in ticker_list:
-            c = Stock(sym, "SMART", "USD")
-            contracts.append(c)
-            try:
-                self.ib.reqMktData(c, "", False, False)
-            except Exception:
-                pass
+        start = time.monotonic()
 
         # 等数据就绪
-        while time.time() - start < timeout:
+        while time.monotonic() - start < timeout:
             if should_stop and should_stop():
                 logger.info("交易组件预热收到停止请求")
                 return False
-            ready = 0
-            for c in contracts:
-                try:
-                    ticker = self.ib.ticker(c)
-                    if ticker and ticker.last > 0:
-                        ready += 1
-                except Exception:
-                    pass
+            ready = self._preheat_ready_count_for(contracts)
 
             if ready >= self.EXPECTED_PREHEAT_SYMBOLS \
-               and (time.time() - start) >= self.PREHEAT_MIN_SECONDS:
+               and (time.monotonic() - start) >= self.PREHEAT_MIN_SECONDS:
                 self._preheated = True
                 return True
 
             time.sleep(5)
 
+        return False
+
+    async def preheat_async(self, timeout: int = 25, should_stop=None) -> bool:
+        """Preheat on the IB asyncio loop; ib_insync subscriptions are not thread-safe."""
+        if self._preheated:
+            return True
+        contracts = self._start_preheat_subscriptions()
+        if not contracts:
+            return False
+        start = time.monotonic()
+        while time.monotonic() - start < timeout:
+            if should_stop and should_stop():
+                logger.info("交易组件异步预热收到停止请求")
+                return False
+            ready = self._preheat_ready_count_for(contracts)
+            if ready >= self.EXPECTED_PREHEAT_SYMBOLS \
+               and (time.monotonic() - start) >= self.PREHEAT_MIN_SECONDS:
+                self._preheated = True
+                return True
+            await asyncio.sleep(1)
         return False
 
     # ─── 事件回调 ───

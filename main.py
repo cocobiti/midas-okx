@@ -294,8 +294,7 @@ async def init_core():
 
     try:
         preheated = await asyncio.wait_for(
-            asyncio.to_thread(
-                state.trader.preheat,
+            state.trader.preheat_async(
                 timeout=25,
                 should_stop=lambda: state.shutting_down,
             ),
@@ -304,7 +303,12 @@ async def init_core():
     except Exception as e:
         logger.warning(f"交易组件预热超时或失败 (周末正常): {e}")
         preheated = False
-    logger.info(f"数据预热完成: {preheated}")
+    logger.info(
+        "数据预热完成: %s（IB 行情就绪 %s/%s）",
+        preheated,
+        state.trader._preheat_data_count,
+        len(CONFIG["symbols"]),
+    )
 
     # 工具注入
     tools.ib = state.ib
