@@ -92,7 +92,7 @@ IBKR_INTEGRATION=1 IBKR_PAPER_ORDER_TEST=1 python -m unittest tests.test_ibkr_in
 ## 安全约束
 
 - `config/strategy.yaml` 的 `paper_only: true` 必须保持开启。
-- 应用每天重置为暂停，需通过授权 Telegram 会话启动交易。
+- 首次需通过授权 Telegram 会话启动交易；随后授权会持久保存，同一账户与运行模式在 Midas/服务器重启、IB 短暂断线及新交易日会通过安全校验后自动恢复。人工暂停、风控熔断、账户/保护单异常会撤销该授权。
 - `.env`、日志、数据目录、IBC 凭据和运行时生成的策略快照均被 `.gitignore` 排除。
 - 云主机完全宕机时，本机定时器无法告警；应额外启用腾讯云主机/公网探测告警。
 
@@ -114,7 +114,7 @@ LIVE_TRADING_ACK=I_UNDERSTAND_LIVE_TRADING
 
 3. IBC 使用 `TradingMode=live`、`OverrideTwsApiPort=4001` 和 `ReadOnlyApi=yes`。确认余额、持仓、活动订单、Alpaca IEX 行情时间戳和 Telegram 启动横幅均正确。
 4. 正式小额试运行时把 IBC `ReadOnlyApi` 与 `IBKR_READONLY` 都改为 `no/false`。实盘模板默认限制为单仓、单笔/总敞口 500 美元、每日最多 5 次开仓，并以 0.25% 或 100 美元中更严格者触发熔断。
-5. 每个交易日仍必须从白名单 Telegram 会话人工启动。报价超过 15 秒、缺少双边报价、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
+5. 首次必须从白名单 Telegram 会话人工启动；之后授权持续有效，直至人工暂停或安全条件主动撤销。报价超过 15 秒、缺少双边报价、点差超过 0.30%、IB 持仓/订单与本地冲突、保护单缺失或账户不匹配时，程序会拒绝下单并暂停。
 
 成交后通过 IBKR `commissionReport` 归集开仓与平仓的实际佣金。Telegram 平仓通知、经验库、胜率和本地日内盈亏均使用净盈亏；若佣金报告超过 15 秒仍未到达，会明确标记并按已收到的金额暂时归档，账户级 IBKR Daily PnL 继续作为最终风控对账。回测默认按 IBKR Pro Tiered 的每股费率、每单最低 0.35 美元和第三方费用估算，避免小额订单被旧的固定 bps 模型低估成本。
 

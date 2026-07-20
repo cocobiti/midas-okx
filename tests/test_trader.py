@@ -109,6 +109,20 @@ class TraderTests(unittest.TestCase):
         self.assertTrue(self.trader.paused)
         self.assertEqual(self.ib.orders, [])
 
+    def test_safety_pause_revokes_durable_authorization(self):
+        reasons = []
+        trader = DayTrader(
+            self.ib,
+            "DU123",
+            FakeSignals(),
+            {"risk": {}},
+            authorization_revoker=reasons.append,
+        )
+        trader.paused = False
+        result = trader.execute_signal("AAPL", "long")
+        self.assertIn("余额", result)
+        self.assertEqual(reasons, ["account_balance_unavailable"])
+
     def test_new_entry_is_blocked_after_cutoff(self):
         self.trader.signals.entry_window_open = False
         self.trader.paused = False

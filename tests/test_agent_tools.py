@@ -82,6 +82,10 @@ class FakeTrader:
     def _broker_symbol_conflict(self, symbol):
         return ""
 
+    def enable_trading(self):
+        self.paused = False
+        return True, "日内交易已启动"
+
 
 class AgentToolTests(unittest.TestCase):
     def test_router_enables_conversation_memory(self):
@@ -124,6 +128,25 @@ class AgentToolTests(unittest.TestCase):
         self.assertIn("星期一", result)
         self.assertIn("当前是否开盘=是", result)
         self.assertIn("交易系统：已暂停", result)
+
+    def test_start_and_stop_update_durable_authorization(self):
+        events = []
+        executor = ToolExecutor()
+        executor.trader = FakeTrader()
+        executor.on_trading_enabled = lambda: events.append("granted")
+        executor.on_trading_disabled = lambda reason: events.append(reason)
+        self.assertIn("已启动", executor.tool_start_trading({}))
+        self.assertEqual(events, ["granted"])
+        self.assertIn("已暂停", executor.tool_stop_trading({}))
+        self.assertEqual(events, ["granted", "operator_stopped"])
+
+    def test_start_fails_closed_when_authorization_cannot_be_saved(self):
+        executor = ToolExecutor()
+        executor.trader = FakeTrader()
+        executor.on_trading_enabled = lambda: (_ for _ in ()).throw(OSError("disk full"))
+        result = executor.tool_start_trading({})
+        self.assertIn("拒绝启动交易", result)
+        self.assertTrue(executor.trader.paused)
 
     def test_market_scan_serializes_numpy_values(self):
         executor = ToolExecutor()

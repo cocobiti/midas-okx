@@ -87,6 +87,8 @@ class DayTrader:
         config: dict,
         notifier=None,
         runtime: Optional[RuntimeSafety] = None,
+        authorization_revoker=None,
+        session_state_updater=None,
     ):
         self.ib = ib
         self.account = account
@@ -94,6 +96,8 @@ class DayTrader:
         self.config = config
         self.notifier = notifier  # synchronous dispatcher: notifier(message: str)
         self.runtime = runtime
+        self.authorization_revoker = authorization_revoker
+        self.session_state_updater = session_state_updater
         self.live_mode = bool(runtime and runtime.is_live)
         self.readonly = bool(runtime and runtime.readonly)
 
@@ -141,6 +145,35 @@ class DayTrader:
         self.ib.orderStatusEvent += self._on_order_status
         self.ib.positionEvent += self._on_position_update
         self.ib.commissionReportEvent += self._on_commission_report
+
+    def _pause_for_safety(self, reason: str) -> None:
+        self.paused = True
+        if self.authorization_revoker:
+            try:
+                self.authorization_revoker(reason)
+            except Exception as exc:
+                logger.error("撤销持久交易授权失败: %s", exc)
+
+    def _sync_session_state(self) -> None:
+        if self.session_state_updater:
+            try:
+                self.session_state_updater(
+                    self.daily_start_balance,
+                    self.daily_order_count,
+                )
+            except Exception as exc:
+                self.paused = True
+                logger.critical("持久化交易会话状态失败，已暂停新开仓: %s", exc)
+                self._notify(
+                    "🚨 [交易授权存储异常]\n"
+                    "无法保存当前交易授权/日内计数，系统已暂停新开仓。\n"
+                    "请检查服务器磁盘和 data 目录权限后重新启动交易。"
+                )
+                if self.authorization_revoker:
+                    try:
+                        self.authorization_revoker("session_state_persist_failed")
+                    except Exception as revoke_exc:
+                        logger.critical("撤销异常交易授权失败: %s", revoke_exc)
 
     # ─── 预热 ───
     def _start_preheat_subscriptions(self) -> list:
@@ -272,7 +305,7 @@ class DayTrader:
             filled = float(getattr(trade.orderStatus, "filled", 0) or 0)
             if 0 < filled < requested and not pos.protection_alerted:
                 pos.protection_alerted = True
-                self.paused = True
+                self._pause_for_safety("entry_partial_fill")
                 self._notify(
                     f"🚨 [部分成交保护]\n{symbol} 入场仅成交 {filled:g}/{requested:g} 股。\n"
                     "已暂停新开仓，请立即核对 IBKR 子订单数量。"
@@ -293,7 +326,7 @@ class DayTrader:
                             or pos.entry_price
                         )
                         pos.state = "ACTIVE"
-                        self.paused = True
+                        self._pause_for_safety("entry_partial_cancel")
                         logger.critical("入场订单部分成交后取消: %s %s股", symbol, filled)
                         self._reconcile_protective_quantities(pos)
                     else:
@@ -303,7 +336,7 @@ class DayTrader:
                 elif pos.state == "PENDING_EXIT" and trade.order.orderId == pos.exit_order_id:
                     pos.state = "ACTIVE"
                     pos.exit_order_id = 0
-                    self.paused = True
+                    self._pause_for_safety("exit_order_failed")
                     logger.critical("平仓订单 %s %s: %s，将由尾盘任务重试", symbol, trade.order.orderId, status)
                     self._notify(
                         f"🚨 [平仓失败]\n{symbol} 平仓订单状态：{status}\n"
@@ -530,7 +563,16 @@ class DayTrader:
         if self._find_unprotected_positions():
             self.paused = True
             return False, "IBKR 存在未确认止损保护的持仓"
+        if self.daily_start_balance <= 0:
+            self.daily_start_balance = self._get_balance()
+        if self.daily_start_balance <= 0:
+            self.paused = True
+            return False, "账户净值尚未同步"
+        if self._daily_loss_reached(self.reconcile_daily_pnl()):
+            self._pause_for_safety("daily_loss_limit")
+            return False, "日内亏损已达上限"
         self.paused = False
+        self._sync_session_state()
         return True, "日内交易已启动"
 
     def execute_signal(self, symbol: str, direction: str, reason: str = "") -> str:
@@ -559,7 +601,7 @@ class DayTrader:
 
         conflict = self._broker_symbol_conflict(symbol)
         if conflict:
-            self.paused = True
+            self._pause_for_safety("broker_state_conflict")
             logger.critical("IBKR 状态冲突，已暂停交易: %s", conflict)
             return conflict
 
@@ -578,7 +620,7 @@ class DayTrader:
         # 计算仓位
         balance = self._get_balance()
         if balance <= 0:
-            self.paused = True
+            self._pause_for_safety("account_balance_unavailable")
             logger.critical("无法读取账户净值，已暂停交易并拒绝开仓")
             return "无法获取账户余额，拒接开仓保护"
         target_notional = balance * self.max_position_pct
@@ -592,7 +634,7 @@ class DayTrader:
                 price = bars[-1].close
         if price <= 0:
             if self.live_mode:
-                self.paused = True
+                self._pause_for_safety("execution_quote_unavailable")
             source = "外部实时" if self._uses_external_quotes() else "IBKR 实时"
             return f"{symbol} 无可用于下单的{source}报价: {quote_error}"
 
@@ -698,6 +740,7 @@ class DayTrader:
         self.open_trades[symbol] = pos
         pos.atr_value = atr
         self.daily_order_count += 1
+        self._sync_session_state()
 
         result = (
             f"已提交 {direction} {symbol} IOC 入场订单 | "
@@ -768,7 +811,7 @@ class DayTrader:
                 raise RuntimeError(f"未发现有效{'/'.join(missing)}子订单")
             return True
         except Exception as exc:
-            self.paused = True
+            self._pause_for_safety("partial_fill_protection_failed")
             logger.critical("%s 部分成交保护单核对失败: %s", pos.symbol, exc)
             self._notify(
                 f"🚨 [部分成交保护异常]\n{pos.symbol}: {exc}\n"
@@ -965,7 +1008,7 @@ class DayTrader:
             return ["UNKNOWN"] if self.live_mode else []
 
     def _halt_for_missing_protection(self, pos: Position, reason: str) -> None:
-        self.paused = True
+        self._pause_for_safety("protective_order_missing")
         if pos.protection_alerted:
             return
         pos.protection_alerted = True
@@ -985,7 +1028,7 @@ class DayTrader:
             }
         except Exception as exc:
             if self.live_mode:
-                self.paused = True
+                self._pause_for_safety("protective_orders_unreadable")
                 logger.critical("无法读取保护订单，实盘已暂停: %s", exc)
                 return False
             return True
@@ -1081,7 +1124,7 @@ class DayTrader:
             self.daily_start_balance = self._get_balance()
         effective_pnl = self.reconcile_daily_pnl()
         if self._daily_loss_reached(effective_pnl):
-            self.paused = True
+            self._pause_for_safety("daily_loss_limit")
             self._notify(
                 f"🚨 [风控熔断]\n"
                 f"━━━━━━━━━━━━━━\n"
@@ -1176,7 +1219,7 @@ class DayTrader:
                 if stop:
                     pos.bracket = {"parent_id": 0, "stop_id": stop, "tp_id": target}
                 else:
-                    self.paused = True
+                    self._pause_for_safety("restored_position_unprotected")
                     logger.critical(
                         "恢复持仓 %s 时未发现 IB 端止损保护；已暂停新开仓，请人工核对后再恢复。", sym
                     )
@@ -1284,7 +1327,7 @@ class DayTrader:
             pos.stop_loss = new_sl
             return True
         except Exception as e:
-            self.paused = True
+            self._pause_for_safety("stop_modification_failed")
             logger.critical(f"修改止损失败 {pos.symbol}: {e}")
             self._notify(
                 f"🚨 [移动止损失败]\n{pos.symbol}: {e}\n"

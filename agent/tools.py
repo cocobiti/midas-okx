@@ -57,6 +57,8 @@ class ToolExecutor:
         self.config = None    # 挂载全局配置
         self.config_path = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
         self.event_loop = None
+        self.on_trading_enabled = None
+        self.on_trading_disabled = None
 
     @staticmethod
     def _normalize_symbol(raw_symbol) -> str:
@@ -115,6 +117,12 @@ class ToolExecutor:
         if self.trader is None:
             return "交易引擎未初始化"
         ok, message = self.trader.enable_trading()
+        if ok and self.on_trading_enabled:
+            try:
+                self.on_trading_enabled()
+            except Exception as exc:
+                self.trader.paused = True
+                return f"拒绝启动交易：无法持久保存交易授权 ({exc})"
         return message if ok else f"拒绝启动交易：{message}"
 
     def tool_stop_trading(self, args: dict) -> str:
@@ -124,6 +132,8 @@ class ToolExecutor:
         # 强平所有持仓
         for t in list(self.trader.open_trades.values()):
             self.trader.exit_trade(t)
+        if self.on_trading_disabled:
+            self.on_trading_disabled("operator_stopped")
         return "交易已暂停，所有持仓已平仓"
 
     def tool_get_positions(self, args: dict) -> str:

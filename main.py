@@ -39,6 +39,7 @@ from core.signals import ET, SignalEngine
 from core.trader import DayTrader
 from core.config_store import load_config
 from core.safety import load_runtime_safety, masked_account, validate_runtime_safety
+from core.trading_session import TradingSessionStore
 from core.tasks import BackgroundTaskManager
 from core.rag import ExperienceDB
 from agent.llm import llm
@@ -66,6 +67,9 @@ CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
 CONFIG = load_config(CONFIG_PATH)
 
 RUNTIME = load_runtime_safety(CONFIG)
+TRADING_SESSION = TradingSessionStore(
+    os.getenv("MIDAS_TRADING_SESSION", "data/trading_session.json")
+)
 MARKET_DATA_TYPE = 1 if RUNTIME.is_live else int(
     CONFIG.get("data", {}).get("market_data_type", 3)
 )
@@ -109,8 +113,32 @@ class AppState:
         self.shutdown_complete = False
         self.stop_event = None
         self.background_tasks = BackgroundTaskManager(logger)
+        self.startup_trading_status = "已暂停（尚未获得持续交易授权）"
 
 state = AppState()
+
+
+def grant_trading_authorization() -> None:
+    if not state.trader or not CONFIG.get("account"):
+        raise RuntimeError("交易组件或账户尚未就绪")
+    TRADING_SESSION.grant(
+        new_york_date(),
+        CONFIG["account"],
+        RUNTIME.mode,
+        daily_start_balance=state.trader.daily_start_balance,
+        daily_order_count=state.trader.daily_order_count,
+    )
+
+
+def revoke_trading_authorization(reason: str) -> None:
+    TRADING_SESSION.revoke(reason)
+
+
+def update_trading_session(daily_start_balance: float, daily_order_count: int) -> None:
+    TRADING_SESSION.update_runtime(
+        daily_start_balance=daily_start_balance,
+        daily_order_count=daily_order_count,
+    )
 
 
 async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
@@ -241,8 +269,22 @@ async def init_core():
             state.ib_outage_active = False
             logger.info("IB Gateway 重新连接成功！")
             if state.trader:
-                state.trader.paused = getattr(state, 'was_paused_before_disconnect', True)
-                state_str = "今日暂不交易 ⏸️" if state.trader.paused else "持续监控中 🚀"
+                authorization = TRADING_SESSION.authorized_intent(
+                    CONFIG["account"], RUNTIME.mode
+                )
+                if authorization:
+                    restored, restore_message = state.trader.enable_trading()
+                    if restored:
+                        grant_trading_authorization()
+                        state_str = "已通过安全校验并自动恢复 🚀"
+                    else:
+                        revoke_trading_authorization(
+                            f"reconnect_restore_failed:{restore_message}"
+                        )
+                        state_str = f"恢复失败，保持暂停：{restore_message} ⏸️"
+                else:
+                    state.trader.paused = True
+                    state_str = "无持续交易授权，保持暂停 ⏸️"
             else:
                 state_str = "交易引擎初始化中"
             msg = (
@@ -273,6 +315,8 @@ async def init_core():
         CONFIG,
         notifier=tg_notify,
         runtime=RUNTIME,
+        authorization_revoker=revoke_trading_authorization,
+        session_state_updater=update_trading_session,
     )
     state.experience = ExperienceDB("data/experience.db")
     state.trader.experience = state.experience  # 注入经验库引用，供 _record_exit 使用
@@ -318,6 +362,8 @@ async def init_core():
     tools.scheduler = state.scheduler
     tools.config = CONFIG
     tools.config_path = CONFIG_PATH
+    tools.on_trading_enabled = grant_trading_authorization
+    tools.on_trading_disabled = revoke_trading_authorization
 
     state.prepared = True
 
@@ -326,6 +372,26 @@ async def init_core():
         state.trader.sync_positions_from_ib()
     except Exception as e:
         logger.warning(f"启动同步持仓失败: {e}")
+
+    current_trading_date = new_york_date()
+    saved_session = TRADING_SESSION.authorized_intent(CONFIG["account"], RUNTIME.mode)
+    if saved_session:
+        same_day = saved_session.get("trading_date") == current_trading_date
+        state.trader.daily_start_balance = (
+            float(saved_session.get("daily_start_balance", 0) or 0) if same_day else 0.0
+        )
+        state.trader.daily_order_count = (
+            int(saved_session.get("daily_order_count", 0) or 0) if same_day else 0
+        )
+        restored, restore_message = state.trader.enable_trading()
+        if restored:
+            grant_trading_authorization()
+            state.startup_trading_status = "已自动恢复持续交易授权 🚀"
+            logger.warning("已从持久会话自动恢复持续交易授权")
+        else:
+            revoke_trading_authorization(f"restart_restore_failed:{restore_message}")
+            state.startup_trading_status = f"恢复授权失败，保持暂停：{restore_message}"
+            logger.critical("恢复持续交易授权失败: %s", restore_message)
 
     logger.info("Midas 就绪")
 
@@ -554,13 +620,14 @@ async def job_morning_card():
             f"IB Gateway：{status}\n"
             f"风控最大日损：{CONFIG.get('risk', CONFIG).get('max_daily_loss_pct', 0.03)*100:.0f}%\n"
             f"━━━━━━━━━━━━━━\n"
-            f"请确认是否开启今天的自动交易："
+            f"当前自动交易：{'已启动（持续授权）' if state.trader and not state.trader.paused else '已暂停'}\n"
+            f"需要调整状态吗？"
         )
         
         keyboard = [
             [
-                InlineKeyboardButton("✅ 启动今日交易", callback_data="start_trade"),
-                InlineKeyboardButton("⏸️ 今日暂不交易", callback_data="pause_trade")
+                InlineKeyboardButton("✅ 启动持续交易", callback_data="start_trade"),
+                InlineKeyboardButton("⏸️ 暂停自动交易", callback_data="pause_trade")
             ]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -691,16 +758,24 @@ async def start_tg_bot():
             if query.data == "start_trade":
                 ok, message = state.trader.enable_trading()
                 if ok:
-                    logger.info("已切换为允许交易状态")
-                    suffix = "✅ 机器人状态：已启动今日交易 🚀"
+                    try:
+                        grant_trading_authorization()
+                    except Exception as exc:
+                        state.trader.paused = True
+                        ok = False
+                        message = f"无法持久保存交易授权 ({exc})"
+                if ok:
+                    logger.info("已切换为持续允许交易状态")
+                    suffix = "✅ 机器人状态：持续交易授权已启用 🚀"
                 else:
                     logger.warning("拒绝启动交易: %s", message)
                     suffix = f"⛔ 启动失败：{message}"
                 await query.edit_message_text(text=f"{query.message.text}\n\n{suffix}")
             elif query.data == "pause_trade":
                 state.trader.paused = True
+                revoke_trading_authorization("operator_paused")
                 logger.info("已切换为暂停交易状态")
-                await query.edit_message_text(text=f"{query.message.text}\n\n⏸️ 机器人状态：今日暂不交易")
+                await query.edit_message_text(text=f"{query.message.text}\n\n⏸️ 机器人状态：自动交易已暂停")
 
         app = Application.builder().token(tg_token).build()
         state.tg_app = app
@@ -927,7 +1002,7 @@ async def main():
         await init_core()
     except Exception as e:
         logger.error(f"核心初始化失败: {e}")
-        return
+        raise
     if state.shutting_down:
         await shutdown()
         return
@@ -952,6 +1027,7 @@ async def main():
                 f"API端口：{RUNTIME.port}\n"
                 f"策略行情：{state.signals.market_data_label}\n"
                 f"IB行情请求：{market_data_type_label(MARKET_DATA_TYPE)}\n"
+                f"交易状态：{state.startup_trading_status}\n"
                 "IB Gateway 已连接，账户数据已同步。\n"
                 "Telegram Agent 与交易监控运行正常。",
                 attempts=5,
@@ -1001,9 +1077,36 @@ async def main():
                 state.trader.daily_pnl = 0.0
                 state.trader.daily_start_balance = 0.0
                 state.trader.daily_order_count = 0
-                state.trader.paused = True  # 每天重置为暂停，需手动启动
+                persistent_authorization = TRADING_SESSION.authorized_intent(
+                    CONFIG["account"], RUNTIME.mode
+                )
+                if persistent_authorization:
+                    if not state.ib_outage_active:
+                        restored, restore_message = state.trader.enable_trading()
+                        if not restored:
+                            revoke_trading_authorization(
+                                f"new_day_restore_failed:{restore_message}"
+                            )
+                    if not state.trader.paused or state.ib_outage_active:
+                        grant_trading_authorization()
+                else:
+                    state.trader.paused = True
                 state.signals.clear_news_bias()
                 logger.info(f"日重置完成: {today}")
+                if persistent_authorization and (
+                    not state.trader.paused or state.ib_outage_active
+                ):
+                    tg_notify(
+                        "🌅 [新交易日已续行]\n"
+                        f"美东日期：{today}\n"
+                        "日内盈亏与订单计数已重置；持续交易授权仍然有效。"
+                    )
+                else:
+                    tg_notify(
+                        "⛔ [新交易日未能续行]\n"
+                        f"美东日期：{today}\n"
+                        "自动交易保持暂停，请检查系统状态后重新启动。"
+                    )
 
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
