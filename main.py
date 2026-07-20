@@ -90,6 +90,9 @@ class AppState:
         self.tg_app = None  # telegram.ext.Application
         self.loop: asyncio.AbstractEventLoop = None
         self.prepared = False
+        self.ib_outage_active = False
+        self.on_ib_disconnected = None
+        self.on_ib_connected = None
         self.was_paused_before_disconnect = True
         self.shutting_down = False
         self.shutdown_complete = False
@@ -107,6 +110,7 @@ async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
     for attempt in range(1, attempts + 1):
         try:
             await state.tg_app.bot.send_message(chat_id=chat_id, text=message)
+            logger.info("Telegram 通知发送成功")
             return
         except Exception as exc:
             logger.warning("Telegram 消息发送失败（%s/%s）: %s", attempt, attempts, exc)
@@ -184,7 +188,8 @@ async def init_core():
         logger.warning("账户摘要预加载失败，将使用连接时缓存: %s", exc)
 
     def on_disconnected():
-        if state.prepared:
+        if state.prepared and not state.shutting_down and not state.ib_outage_active:
+            state.ib_outage_active = True
             logger.warning("IB Gateway 断开连接！")
             if state.trader:
                 state.was_paused_before_disconnect = state.trader.paused
@@ -201,22 +206,27 @@ async def init_core():
             tg_notify(msg)
 
     def on_connected():
-        if state.prepared:
+        if state.prepared and not state.shutting_down and state.ib_outage_active:
+            state.ib_outage_active = False
             logger.info("IB Gateway 重新连接成功！")
             if state.trader:
                 state.trader.paused = getattr(state, 'was_paused_before_disconnect', True)
                 state_str = "今日暂不交易 ⏸️" if state.trader.paused else "持续监控中 🚀"
-                msg = (
-                    "🟢 [连接已恢复]\n"
-                    "━━━━━━━━━━━━━━\n"
-                    "IB Gateway 重新连接成功！\n"
-                    f"机器人状态：{state_str}\n"
-                    "━━━━━━━━━━━━━━"
-                )
-                tg_notify(msg)
+            else:
+                state_str = "交易引擎初始化中"
+            msg = (
+                "🟢 [连接已恢复]\n"
+                "━━━━━━━━━━━━━━\n"
+                "IB Gateway 重新连接成功！\n"
+                f"机器人状态：{state_str}\n"
+                "━━━━━━━━━━━━━━"
+            )
+            tg_notify(msg)
 
     state.ib.disconnectedEvent += on_disconnected
     state.ib.connectedEvent += on_connected
+    state.on_ib_disconnected = on_disconnected
+    state.on_ib_connected = on_connected
 
     # 初始化各组件
     state.signals = SignalEngine(state.ib, CONFIG)
@@ -757,11 +767,15 @@ async def main():
     await tg_task
     print("DEBUG: Telegram Bot 完成", flush=True)
     if state.prepared and state.ib.isConnected() and state.tg_app:
-        tg_notify(
-            "🟢 [Midas 已就绪]\n"
-            "IB Gateway 已连接，账户数据已同步。\n"
-            "Telegram Agent 与交易监控运行正常。"
-        )
+        try:
+            await _send_telegram_with_retry(
+                "🟢 [Midas 已就绪]\n"
+                "IB Gateway 已连接，账户数据已同步。\n"
+                "Telegram Agent 与交易监控运行正常。",
+                attempts=5,
+            )
+        except Exception as exc:
+            logger.error("Midas 就绪通知最终发送失败: %s", exc)
 
 
     print("DEBUG: 进入主循环", flush=True)
@@ -780,6 +794,8 @@ async def main():
             
             # 自动重连检查
             if state.prepared and not state.ib.isConnected():
+                if state.on_ib_disconnected:
+                    state.on_ib_disconnected()
                 logger.error("检测到 IB 连接断开，尝试重连...")
                 try:
                     await state.ib.connectAsync(
@@ -787,6 +803,8 @@ async def main():
                         port=int(os.getenv("IBKR_PORT", str(CONFIG.get("ib_port", 4002)))),
                         clientId=int(os.getenv("IBKR_CLIENT_ID", str(CONFIG.get("ib_client_id", 1)))),
                     )
+                    if state.ib.isConnected() and state.on_ib_connected:
+                        state.on_ib_connected()
                 except Exception as e:
                     logger.error(f"重连失败: {e}")
 
