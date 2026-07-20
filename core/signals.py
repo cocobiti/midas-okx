@@ -22,6 +22,7 @@ from core.market_data import AlpacaMarketData, MarketDataError
 
 ET = pytz.timezone('America/New_York')
 _bar_cache: Dict[str, Tuple[float, list]] = {}
+_bar_cache_lock = threading.RLock()
 _CACHE_TTL = 300
 _yf_lock = threading.Lock()
 _yf_blocked_until = 0.0
@@ -42,7 +43,8 @@ def _note_yf_failure(error: Exception) -> None:
             _yf_blocked_until = time.time() + _YF_BACKOFF_SECONDS
 
 def _cached(symbol: str, min_count: int) -> Optional[list]:
-    entry = _bar_cache.get(symbol)
+    with _bar_cache_lock:
+        entry = _bar_cache.get(symbol)
     if entry:
         ts, bars = entry
         if time.time() - ts < _CACHE_TTL and len(bars) >= min_count:
@@ -88,7 +90,8 @@ def fetch_batch(symbols: list, days: int = 5) -> Dict[str, list]:
                 ))
             if bars:
                 results[sym] = bars
-                _bar_cache[sym] = (time.time(), bars)
+                with _bar_cache_lock:
+                    _bar_cache[sym] = (time.time(), bars)
     except Exception as e:
         _note_yf_failure(e)
         import logging
@@ -530,7 +533,8 @@ class SignalEngine:
                 if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc).astimezone(tz_et)
                 else: dt = dt.astimezone(tz_et)
                 bars.append(BarData(dt, float(row['Open']), float(row['High']), float(row['Low']), float(row['Close']), int(row.get('Volume', 0))))
-            _bar_cache[symbol] = (time.time(), bars)
+            with _bar_cache_lock:
+                _bar_cache[symbol] = (time.time(), bars)
             return bars[-count:]
         except Exception as e:
             _note_yf_failure(e)
@@ -555,7 +559,8 @@ class SignalEngine:
             for bar in raw_bars
         ]
         if bars:
-            _bar_cache[symbol] = (time.time(), bars)
+            with _bar_cache_lock:
+                _bar_cache[symbol] = (time.time(), bars)
         return bars
 
     def _bars_are_fresh(self, bars: list, now: Optional[datetime] = None) -> bool:
