@@ -98,6 +98,14 @@ def save_state(path: Path, state: dict) -> None:
     temporary.replace(path)
 
 
+def notification_needed(previous: dict, healthy: bool) -> bool:
+    """Return whether a transition still needs a successful notification."""
+    last_notified = previous.get("notified_healthy", previous.get("healthy"))
+    return (last_notified is None and not healthy) or (
+        last_notified is not None and last_notified != healthy
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--state", type=Path, default=Path("/var/lib/midas-health/state.json"))
@@ -117,21 +125,32 @@ def main() -> int:
     }
     healthy = all(result[0] for result in checks.values())
     previous = load_state(args.state)
-    changed = previous.get("healthy") is not None and previous.get("healthy") != healthy
-    first_failure = previous.get("healthy") is None and not healthy
+    needs_notification = notification_needed(previous, healthy)
 
     details = ", ".join(
         f"{name}={'正常' if ok else '异常'}（{detail}）"
         for name, (ok, detail) in checks.items()
     )
-    if changed or first_failure:
+    notification_sent = False
+    if needs_notification:
         prefix = "✅ Midas 服务恢复" if healthy else "🚨 Midas 健康检查失败"
         try:
             send_telegram(f"{prefix}\n{details}")
+            notification_sent = True
         except Exception as exc:
             details = f"{details}，Telegram 告警发送异常（{exc}）"
 
-    save_state(args.state, {"healthy": healthy, "checked_at": int(time.time()), "details": details})
+    last_notified = previous.get("notified_healthy", previous.get("healthy"))
+    if previous.get("healthy") is None and healthy:
+        last_notified = True
+    if notification_sent:
+        last_notified = healthy
+    save_state(args.state, {
+        "healthy": healthy,
+        "notified_healthy": last_notified,
+        "checked_at": int(time.time()),
+        "details": details,
+    })
     print(details)
     return 0 if healthy else 1
 

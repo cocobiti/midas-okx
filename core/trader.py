@@ -21,6 +21,8 @@ import math
 import numpy as np
 from ib_insync import IB, Stock, MarketOrder, LimitOrder, StopOrder, Order, Trade
 
+from core.account import get_net_liquidation
+
 logger = logging.getLogger("midas")
 
 
@@ -448,10 +450,7 @@ class DayTrader:
     # ─── 工具方法 ───
     def _get_balance(self) -> float:
         try:
-            vals = self.ib.accountSummary(self.account)
-            for v in vals:
-                if v.tag == "NetLiquidation":
-                    return float(v.value)
+            return get_net_liquidation(self.ib, self.account)
         except Exception as e:
             logger.warning(f"获取账户余额失败: {e}")
         return 0.0  # 绝对不能默认 100000 兜底

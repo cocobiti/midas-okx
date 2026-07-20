@@ -88,6 +88,7 @@ class AppState:
         self.router: AgentRouter = None
         self.scheduler: AsyncIOScheduler = None
         self.tg_app = None  # telegram.ext.Application
+        self.loop: asyncio.AbstractEventLoop = None
         self.prepared = False
         self.was_paused_before_disconnect = True
         self.shutting_down = False
@@ -98,18 +99,44 @@ class AppState:
 state = AppState()
 
 
-def tg_notify(message: str):
-    """发送 Telegram 消息（安全调用，未配置时静默跳过）"""
+async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
+    """发送 Telegram 通知，并重试短暂的网络故障。"""
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not state.tg_app or not chat_id:
         return
-    try:
-        return state.background_tasks.create(
-            state.tg_app.bot.send_message(chat_id=chat_id, text=message),
+    for attempt in range(1, attempts + 1):
+        try:
+            await state.tg_app.bot.send_message(chat_id=chat_id, text=message)
+            return
+        except Exception as exc:
+            logger.warning("Telegram 消息发送失败（%s/%s）: %s", attempt, attempts, exc)
+            if attempt == attempts:
+                raise
+            await asyncio.sleep(2 ** (attempt - 1))
+
+
+def tg_notify(message: str):
+    """从主事件循环或 Agent 工作线程安全地调度 Telegram 通知。"""
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not state.tg_app or not chat_id or not state.loop or not state.loop.is_running():
+        logger.warning("Telegram 尚未就绪，通知未发送")
+        return None
+
+    def schedule() -> None:
+        state.background_tasks.create(
+            _send_telegram_with_retry(message),
             name="telegram-send",
         )
-    except Exception as exc:
-        logger.warning("Telegram 消息调度失败: %s", exc)
+
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    if running_loop is state.loop:
+        schedule()
+    else:
+        state.loop.call_soon_threadsafe(schedule)
+    return None
 
 
 def is_allowed_telegram_chat(chat_id) -> bool:
@@ -148,6 +175,13 @@ async def init_core():
         CONFIG["account"] = accounts[0] if accounts else ""
     validate_account_mode(CONFIG["account"], CONFIG.get("paper_only", True))
     logger.info(f"账户: {CONFIG['account']}")
+    try:
+        await asyncio.wait_for(
+            state.ib.accountSummaryAsync(CONFIG["account"]),
+            timeout=10,
+        )
+    except Exception as exc:
+        logger.warning("账户摘要预加载失败，将使用连接时缓存: %s", exc)
 
     def on_disconnected():
         if state.prepared:
@@ -156,13 +190,13 @@ async def init_core():
                 state.was_paused_before_disconnect = state.trader.paused
                 state.trader.paused = True
             msg = (
-                "🔴 <b>[连接异常断开]</b>\n"
+                "🔴 [连接异常断开]\n"
                 "━━━━━━━━━━━━━━\n"
                 "检测到 IB Gateway 失去连接！\n"
                 "策略引擎：已自动触发安全熔断 ⏸️\n"
                 "重连机制：正在后台持续尝试重连...\n"
                 "━━━━━━━━━━━━━━\n"
-                "💡 <i>恢复连接后系统将自动恢复断开前的交易状态</i>"
+                "💡 恢复连接后系统将自动恢复断开前的交易状态"
             )
             tg_notify(msg)
 
@@ -173,7 +207,7 @@ async def init_core():
                 state.trader.paused = getattr(state, 'was_paused_before_disconnect', True)
                 state_str = "今日暂不交易 ⏸️" if state.trader.paused else "持续监控中 🚀"
                 msg = (
-                    "🟢 <b>[连接已恢复]</b>\n"
+                    "🟢 [连接已恢复]\n"
                     "━━━━━━━━━━━━━━\n"
                     "IB Gateway 重新连接成功！\n"
                     f"机器人状态：{state_str}\n"
@@ -193,7 +227,6 @@ async def init_core():
     # Agent 路由（若已提前初始化则只补 experience），必须在预热前，否则预热期间收消息会报 NoneType 错
     if state.router is None:
         state.router = AgentRouter()
-        state.router.memory = None
         state.router.scheduler = state.scheduler
     state.router.experience = state.experience
 
@@ -535,7 +568,11 @@ async def start_tg_bot():
             typing_task = asyncio.create_task(keep_typing())
 
             try:
-                reply = await asyncio.to_thread(state.router.process, text)
+                try:
+                    reply = await asyncio.to_thread(state.router.process, text)
+                except Exception as exc:
+                    logger.exception("Telegram Agent 处理失败: %s", exc)
+                    reply = "处理消息时发生异常，请稍后重试。"
             finally:
                 typing_task.cancel()
                 await asyncio.gather(typing_task, return_exceptions=True)
@@ -682,6 +719,8 @@ async def main():
     os.makedirs("logs", exist_ok=True)
     os.makedirs("data", exist_ok=True)
     state.stop_event = asyncio.Event()
+    state.loop = asyncio.get_running_loop()
+    tools.bind_event_loop(state.loop)
     update_heartbeat()
 
     # Systemd 信号处理
@@ -693,7 +732,6 @@ async def main():
 
     # Router 提前初始化（Telegram Bot 需要它，不依赖 IB/预热）
     state.router = AgentRouter()
-    state.router.memory = None
     state.router.scheduler = state.scheduler
 
     # Telegram Bot 先启动（与核心预热并行，周末也能立刻响应）
@@ -718,6 +756,12 @@ async def main():
     # 等 Telegram Bot 就绪
     await tg_task
     print("DEBUG: Telegram Bot 完成", flush=True)
+    if state.prepared and state.ib.isConnected() and state.tg_app:
+        tg_notify(
+            "🟢 [Midas 已就绪]\n"
+            "IB Gateway 已连接，账户数据已同步。\n"
+            "Telegram Agent 与交易监控运行正常。"
+        )
 
 
     print("DEBUG: 进入主循环", flush=True)

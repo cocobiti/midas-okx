@@ -3,18 +3,24 @@ Agent 路由层 v2
 
 改进：
 1. OpenAI function calling 替代正则解析
-2. LLM 降级链（MiMo → DeepSeek → 返回兜底）
+2. Telegram 会话与工具调用固定使用 MiMo
 3. Agent 自检（状态查询）
 4. 更健壮的错误处理
 """
 
 import json
+import logging
 import time
 from typing import Optional
 
 from agent.llm import llm
+from agent.memory import ConversationMemory
 from agent.soul import AGENT_SOUL, AGENT_SHORT
 from agent.tools import TOOL_DEFINITIONS, tools
+from core.account import get_account_metrics
+
+
+logger = logging.getLogger(__name__)
 
 
 # 将工具定义转为 OpenAI function calling 格式
@@ -29,8 +35,8 @@ def _to_openai_tools() -> list[dict]:
                 "parameters": {
                     "type": "object",
                     "properties": tool.get("parameters", {}),
-                    "required": list(tool.get("parameters", {}).keys())
-                    if tool.get("parameters") else [],
+                    "required": tool.get("required", []),
+                    "additionalProperties": False,
                 },
             },
         })
@@ -41,7 +47,7 @@ class AgentRouter:
     """Agent 路由核心 v2"""
 
     def __init__(self):
-        self.memory = None
+        self.memory = ConversationMemory()
         self.experience = None
         self.scheduler = None          # apscheduler（外部注入）
         self._start_time = time.time()
@@ -122,6 +128,9 @@ class AgentRouter:
                 messages, tools=None, model="mimo"
             )
             reply = final_resp.get("content", str(final_resp))
+            if not reply or "<tool_call>" in reply:
+                logger.warning("模型未正确总结工具结果，直接返回工具输出")
+                reply = "\n".join(item["content"] for item in tool_msgs)
         else:
             reply = first_resp.get("content", "嗯，我在听。")
 
@@ -137,7 +146,7 @@ class AgentRouter:
     ) -> dict:
         """
         调用 LLM，支持 function calling。
-        降级链：指定模型 → DeepSeek → 返回错误信息
+        Telegram 会话固定使用指定的 MiMo 模型。
         """
         # 选择正确的 client
         if model == "mimo":
@@ -185,12 +194,7 @@ class AgentRouter:
 
             return result
         except Exception as e:
-            # 降级到 DeepSeek
-            if model != "deepseek":
-                try:
-                    return self._chat_with_fc(messages, tools, model="deepseek")
-                except Exception:
-                    pass
+            logger.warning("%s 模型调用失败: %s", model, e)
             return {"content": f"模型暂时不可用，稍后再试。"}
 
     def _execute_tools(self, tool_calls: list) -> list[dict]:
@@ -244,11 +248,14 @@ class AgentRouter:
             try:
                 account = tools.ib.managedAccounts()
                 if account:
-                    vals = tools.ib.accountSummary(account[0])
-                    for v in vals:
-                        if v.tag == "NetLiquidation":
-                            parts.append(f"IB 连接: 正常 (净值 ${v.value})")
-                            break
+                    metrics = get_account_metrics(tools.ib, account[0])
+                    net_liquidation = metrics.get("NetLiquidation")
+                    if net_liquidation:
+                        parts.append(
+                            f"IB 连接: 正常 (净值 ${net_liquidation['value']:,.2f})"
+                        )
+                    else:
+                        parts.append("IB 连接: 正常（账户数据同步中）")
             except Exception:
                 parts.append("IB 连接: 异常")
         else:
@@ -276,7 +283,7 @@ class AgentRouter:
             if self.memory.needs_summary():
                 try:
                     self.memory.summarize_range(
-                        lambda msgs: llm.chat(msgs, model="gemini", max_tokens=256)
+                        lambda msgs: llm.chat(msgs, model="mimo", max_tokens=256)
                     )
                 except Exception:
                     pass

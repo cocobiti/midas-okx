@@ -33,7 +33,7 @@ class FakeIB:
     def isConnected(self):
         return True
 
-    def accountSummary(self, account):
+    def accountValues(self, account):
         raise RuntimeError("unavailable")
 
     def placeOrder(self, contract, order):
@@ -74,6 +74,12 @@ class TraderTests(unittest.TestCase):
         self.assertIn("余额", result)
         self.assertTrue(self.trader.paused)
         self.assertEqual(self.ib.orders, [])
+
+    def test_balance_uses_synchronized_account_cache(self):
+        self.ib.accountValues = lambda account: [
+            SimpleNamespace(tag="NetLiquidation", value="123456.78", currency="USD")
+        ]
+        self.assertEqual(self.trader._get_balance(), 123456.78)
 
     def test_exit_waits_for_broker_fill(self):
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)

@@ -29,6 +29,14 @@ class HealthcheckTests(unittest.TestCase):
             self.assertEqual(healthcheck.load_state(state_path), {"healthy": True})
             self.assertEqual(json.loads(state_path.read_text()), {"healthy": True})
 
+    def test_failed_transition_notification_is_retried(self):
+        previous = {"healthy": False, "notified_healthy": False}
+        self.assertTrue(healthcheck.notification_needed(previous, True))
+        previous["healthy"] = True
+        self.assertTrue(healthcheck.notification_needed(previous, True))
+        previous["notified_healthy"] = True
+        self.assertFalse(healthcheck.notification_needed(previous, True))
+
 
 if __name__ == "__main__":
     unittest.main()

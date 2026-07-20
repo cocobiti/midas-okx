@@ -8,13 +8,21 @@
 """
 
 import json
+import asyncio
+import concurrent.futures
 import time
 from datetime import datetime
 from typing import Optional
 
+from core.account import get_account_metrics
+
 
 class ToolExecutor:
     """工具执行器"""
+
+    MAIN_LOOP_TOOLS = {
+        "start_trading", "stop_trading", "trade", "exit_trade", "get_open_orders",
+    }
 
     def __init__(self):
         self.ib = None        # ib_insync.IB()
@@ -26,8 +34,34 @@ class ToolExecutor:
         self.web_search = None
         self.scanner = None   # MarketScanner
         self.config = None    # 挂载全局配置
+        self.event_loop = None
+
+    def bind_event_loop(self, loop) -> None:
+        self.event_loop = loop
 
     def execute(self, name: str, args: dict) -> str:
+        if name in self.MAIN_LOOP_TOOLS and self.event_loop and self.event_loop.is_running():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is not self.event_loop:
+                result_future: concurrent.futures.Future[str] = concurrent.futures.Future()
+
+                def invoke() -> None:
+                    try:
+                        result_future.set_result(self._execute_local(name, args))
+                    except Exception as exc:
+                        result_future.set_exception(exc)
+
+                self.event_loop.call_soon_threadsafe(invoke)
+                try:
+                    return result_future.result(timeout=20)
+                except Exception as exc:
+                    return f"[工具错误] {name}: {exc}"
+        return self._execute_local(name, args)
+
+    def _execute_local(self, name: str, args: dict) -> str:
         method = getattr(self, f"tool_{name}", None)
         if method is None:
             return f"[未知工具] {name}"
@@ -72,21 +106,25 @@ class ToolExecutor:
         if not self.ib or not self.ib.isConnected():
             return "IB 未连接"
         try:
-            acc = self.ib.managedAccounts()[0]
-            vals = self.ib.accountSummary(acc)
-            result = {}
-            for v in vals:
-                if v.tag in ("NetLiquidation", "AvailableFunds", "BuyingPower"):
-                    result[v.tag] = v.value
-            return json.dumps(result, indent=2)
+            accounts = self.ib.managedAccounts()
+            if not accounts:
+                return "IB 已连接，但没有可用账户"
+            result = get_account_metrics(self.ib, accounts[0])
+            if not result:
+                return "账户数据尚未同步，请稍后重试"
+            return json.dumps(result, indent=2, ensure_ascii=False)
         except Exception as e:
             return f"获取失败: {e}"
 
     def tool_market_scan(self, args: dict) -> str:
-        if not self.scanner:
-            return "扫描器未初始化"
         symbols = args.get("symbols", "AAPL,TSLA,NVDA,MSFT,QQQ,SPY,AMD,META,GOOGL,AMZN")
-        results = self.scanner.scan(symbols)
+        symbol_list = [symbol.strip().upper() for symbol in symbols.split(",") if symbol.strip()]
+        if self.scanner:
+            results = self.scanner.scan(",".join(symbol_list))
+        elif self.signals:
+            results = [self.signals.evaluate(symbol) for symbol in symbol_list]
+        else:
+            return "信号引擎未初始化"
         return json.dumps(results, indent=2, ensure_ascii=False)
 
     def tool_get_signals(self, args: dict) -> str:
@@ -318,6 +356,7 @@ TOOL_DEFINITIONS = [
         "name": "get_signals",
         "description": "获取指定品种的5层策略评分信号",
         "parameters": {"symbol": {"type": "string", "description": "品种代码，如 AAPL"}},
+        "required": ["symbol"],
     },
     {
         "name": "trade",
@@ -327,38 +366,45 @@ TOOL_DEFINITIONS = [
             "direction": {"type": "string", "description": "交易方向：long 做多"},
             "reason": {"type": "string", "description": "交易理由"},
         },
+        "required": ["symbol", "direction"],
     },
     {
         "name": "exit_trade",
         "description": "平仓指定品种的持仓",
         "parameters": {"symbol": {"type": "string", "description": "品种代码"}},
+        "required": ["symbol"],
     },
     {"name": "list_jobs", "description": "列出所有定时任务", "parameters": {}},
     {
         "name": "pause_job",
         "description": "暂停指定的定时任务",
         "parameters": {"job_id": {"type": "string", "description": "任务 ID"}},
+        "required": ["job_id"],
     },
     {
         "name": "resume_job",
         "description": "恢复指定的定时任务",
         "parameters": {"job_id": {"type": "string", "description": "任务 ID"}},
+        "required": ["job_id"],
     },
     {
         "name": "remove_job",
         "description": "删除指定的定时任务",
         "parameters": {"job_id": {"type": "string", "description": "任务 ID"}},
+        "required": ["job_id"],
     },
     {"name": "adjust_weights", "description": "查看各策略层历史表现并获取权重调整建议", "parameters": {}},
     {
         "name": "add_symbol",
         "description": "向关注的股票池中动态添加一只股票",
         "parameters": {"symbol": {"type": "string", "description": "品种代码，如 INTC"}},
+        "required": ["symbol"],
     },
     {
         "name": "remove_symbol",
         "description": "从关注的股票池中移除一只股票",
         "parameters": {"symbol": {"type": "string", "description": "品种代码，如 GOOGL"}},
+        "required": ["symbol"],
     },
     {
         "name": "set_risk_params",
@@ -377,6 +423,7 @@ TOOL_DEFINITIONS = [
         "name": "search_market_news",
         "description": "获取指定股票的最新英文资讯头条及发布时间",
         "parameters": {"symbol": {"type": "string", "description": "品种代码，如 TSLA"}},
+        "required": ["symbol"],
     },
 ]
 
