@@ -1,0 +1,22 @@
+[Unit]
+Description=IB Gateway (Paper Trading)
+After=xvfb.service network-online.target
+Requires=xvfb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+Environment=DISPLAY=:99
+WorkingDirectory=/opt/ibc
+ExecStart=/bin/bash /opt/ibc/gatewaystart_v2.sh -inline
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+

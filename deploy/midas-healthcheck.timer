@@ -1,0 +1,12 @@
+[Unit]
+Description=每分钟执行 Midas 健康检查
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Persistent=true
+Unit=midas-healthcheck.service
+
+[Install]
+WantedBy=timers.target

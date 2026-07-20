@@ -1,0 +1,97 @@
+# Midas 策略配置 v2
+# 美股日内波段交易
+
+# ─── IB 连接 ───
+ib_port: 7497
+ib_client_id: 1
+account: ""   # 留空自动获取
+paper_only: true  # 安全锁：仅允许 DU 开头的 IBKR 模拟账户
+
+# ─── 交易品种 ───
+symbols:
+  - AAPL
+  - TSLA
+  - NVDA
+  - MSFT
+  - AMD
+  - META
+  - GOOGL
+  - AMZN
+  - JPM
+  - V
+  - WMT
+  - COST
+  - LLY
+  - UNH
+  - XOM
+  - CAT
+  - BA
+  - DIS
+  - NFLX
+  - CRM
+
+# ─── 策略权重 ───
+weights:
+  trend: 0.25        # 趋势跟踪 (EMA100+ADX+VWAP)
+  mean_rev: 0.20     # 均值回归 (RSI+布林+VWAP偏离)
+  liquidity: 0.15    # 流动性陷阱 (假突破+量价背离)
+  mtf: 0.20          # 多时间框架 (日线/1H/15Min/5Min)
+  news: 0.20         # 新闻情感 (LLM盘前分析)
+
+# ─── 信号阈值 ───
+signal_thresholds:
+  strong_buy: 0.70   # 总分 >= 0.70 强买入
+  light_buy: 0.50    # 总分 >= 0.50 轻仓
+  ignore: 0.50       # 总分 < 0.50 不操作
+
+# ─── 风控 ───
+risk:
+  max_position_pct: 0.01        # 单笔最大名义仓位占账户净值 1%（不是止损风险）
+  max_daily_loss_pct: 0.03      # 日内最大亏损 3%
+  max_concurrent_positions: 3   # 最多同时持仓 3 笔
+  force_exit_time: "15:50"      # 尾盘强平时间（美东）
+  stop_loss_pct: 0.005          # 止损 -0.5%
+  take_profit_pct: 0.010        # 止盈 +1.0%
+
+# ─── 数据 ───
+data:
+  warmup_bars: 50               # 预热所需最小 bar 数
+  history_days: 30              # 多周期聚合所需历史天数
+  bar_size: "5 mins"            # K 线粒度
+  rth_only: true                # 仅常规交易时段
+
+# ─── 执行 ───
+execution:
+  liquidate_on_shutdown: false  # 服务重启时保留 broker 端保护单，不盲目强平
+
+# ─── 经验库 ───
+experience:
+  db_path: "data/experience.db"
+  chroma_dir: "data/chroma"
+  similar_top_k: 5              # 相似场景检索数
+
+# ─── 定时任务（美东时间） ───
+schedule:
+  premarket_analysis: "9:00"    # 盘前 bias 分析
+  intraday_scan: 5              # 盘中扫描间隔（分钟）
+  daily_review: "16:30"         # 盘后复盘
+  weekly_weights: "sat 12:00"   # 周度权重调整
+
+# ─── LLM ───
+llm:
+  mimo_model: "mimo-v2.5"
+  deepseek_model: "deepseek-v4-pro"
+  gemini_model: "gemini-2.0-flash-lite"
+  gemini_daily_limit: 500
+  timeout_default: 15
+
+# ─── Telegram（可选） ───
+telegram:
+  enabled: true
+  # bot_token 从 .env 读取
+
+# ─── 回测 ───
+backtest:
+  initial_capital: 100000
+  slippage: 0.0005       # 5bps
+  commission: 0.00002    # 2bps

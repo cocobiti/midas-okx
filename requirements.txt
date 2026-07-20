@@ -1,0 +1,31 @@
+# Midas - 美股日内波段交易 Agent
+# Python 3.10+
+
+# IB API
+ib-insync>=0.9.86
+
+# LLM
+openai>=1.0.0
+
+# 定时任务
+apscheduler>=3.10.0
+
+# 配置
+python-dotenv>=1.0.0
+PyYAML>=6.0
+
+# Telegram Bot（可选）
+python-telegram-bot>=20.0
+
+# 数据
+numpy>=1.24.0
+pytz>=2024.1
+
+# RAG 经验库
+chromadb>=0.4.0
+
+# 回测（可选）
+pandas>=2.0.0
+
+# 工具
+httpx>=0.24.0

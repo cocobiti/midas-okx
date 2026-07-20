@@ -1,0 +1,12 @@
+# IBC configuration template. Put the real file outside Git and chmod 600.
+IbLoginId=YOUR_PAPER_USERNAME
+IbPassword=YOUR_PAPER_PASSWORD
+TradingMode=paper
+AcceptIncomingConnectionAction=accept
+ReadOnlyLogin=no
+ReadOnlyApi=no
+OverrideTwsApiPort=4002
+ExistingSessionDetectedAction=primary
+AcceptNonBrokerageAccountWarning=yes
+SaveTwsSettings=yes
+

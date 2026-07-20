@@ -1,0 +1,769 @@
+"""
+Midas - 美股日内波段交易 Agent v2.0
+
+改进：
+1. apscheduler 替代手动定时
+2. systemd service 就绪
+3. 全部致命问题修复整合
+4. 优雅启停
+
+定时任务：
+- 盘前 bias 分析 (9:00 ET)
+- 盘中信号扫描 (9:35-15:50, 每5分钟)
+- 盘后复盘 (16:30)
+- 周度权重调整 (周六 12:00)
+- 对话记忆摘要 (每2小时)
+"""
+
+import sys
+import os
+import signal
+import asyncio
+import logging
+import time
+from datetime import datetime, time as dtime
+from pathlib import Path
+
+# 项目根目录
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
+# Python 3.14: eventkit 需要在模块导入时有 event loop
+_loop = asyncio.new_event_loop()
+asyncio.set_event_loop(_loop)
+
+from ib_insync import IB
+
+from core.signals import SignalEngine
+from core.trader import DayTrader, validate_account_mode
+from core.tasks import BackgroundTaskManager
+from core.rag import ExperienceDB
+from agent.llm import llm
+from agent.router import AgentRouter
+from agent.tools import tools
+from agent.soul import AGENT_SOUL
+
+# ─── 日志 ───
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler("logs/midas.log"),
+        logging.StreamHandler(),
+    ],
+)
+logger = logging.getLogger("midas")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+
+# ─── 配置 ───
+try:
+    import yaml
+    with open("config/strategy.yaml") as f:
+        CONFIG = yaml.safe_load(f)
+except Exception:
+    CONFIG = {
+        "symbols": ["AAPL", "TSLA", "NVDA", "MSFT", "QQQ", "SPY", "AMD", "META", "GOOGL", "AMZN"],
+        "ib_port": 4002,
+        "ib_client_id": 1,
+        "account": "",
+        "max_position_pct": 0.01,
+        "max_daily_loss_pct": 0.03,
+        "max_concurrent_positions": 2,
+        "warmup_bars": 50,
+    }
+
+
+# ─── 全局状态 ───
+class AppState:
+    def __init__(self):
+        self.started_at = datetime.now()
+        self.ib = IB()
+        self.signals: SignalEngine = None
+        self.trader: DayTrader = None
+        self.experience: ExperienceDB = None
+        self.router: AgentRouter = None
+        self.scheduler: AsyncIOScheduler = None
+        self.tg_app = None  # telegram.ext.Application
+        self.prepared = False
+        self.was_paused_before_disconnect = True
+        self.shutting_down = False
+        self.shutdown_complete = False
+        self.stop_event = None
+        self.background_tasks = BackgroundTaskManager(logger)
+
+state = AppState()
+
+
+def tg_notify(message: str):
+    """发送 Telegram 消息（安全调用，未配置时静默跳过）"""
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not state.tg_app or not chat_id:
+        return
+    try:
+        return state.background_tasks.create(
+            state.tg_app.bot.send_message(chat_id=chat_id, text=message),
+            name="telegram-send",
+        )
+    except Exception as exc:
+        logger.warning("Telegram 消息调度失败: %s", exc)
+
+
+def is_allowed_telegram_chat(chat_id) -> bool:
+    """Fail closed: an unset whitelist must not expose trading controls."""
+    raw = (os.getenv("TG_WHITELIST") or os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
+           or os.getenv("TELEGRAM_CHAT_ID") or "")
+    allowed = {value.strip() for value in raw.split(",") if value.strip()}
+    return bool(allowed) and str(chat_id) in allowed
+
+
+def update_heartbeat() -> None:
+    """Expose event-loop liveness to the out-of-process health monitor."""
+    try:
+        Path("data/heartbeat").touch()
+    except OSError as exc:
+        logger.warning("更新健康心跳失败: %s", exc)
+
+
+# ─── 核心初始化 ───
+async def init_core():
+    """初始化 IB 连接 + 预热 + 策略引擎"""
+    logger.info("连接 IB...")
+    await state.ib.connectAsync(
+        host=os.getenv("IBKR_HOST", "127.0.0.1"),
+        port=int(os.getenv("IBKR_PORT", str(CONFIG.get("ib_port", 4002)))),
+        clientId=int(os.getenv("IBKR_CLIENT_ID", str(CONFIG.get("ib_client_id", 1)))),
+    )
+    logger.info("IB 已连接")
+    
+    # 设置市场数据类型为延迟（3），防止无订阅时报错
+    state.ib.reqMarketDataType(3)
+
+    # 获取账号
+    if not CONFIG.get("account"):
+        accounts = state.ib.managedAccounts()
+        CONFIG["account"] = accounts[0] if accounts else ""
+    validate_account_mode(CONFIG["account"], CONFIG.get("paper_only", True))
+    logger.info(f"账户: {CONFIG['account']}")
+
+    def on_disconnected():
+        if state.prepared:
+            logger.warning("IB Gateway 断开连接！")
+            if state.trader:
+                state.was_paused_before_disconnect = state.trader.paused
+                state.trader.paused = True
+            msg = (
+                "🔴 <b>[连接异常断开]</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                "检测到 IB Gateway 失去连接！\n"
+                "策略引擎：已自动触发安全熔断 ⏸️\n"
+                "重连机制：正在后台持续尝试重连...\n"
+                "━━━━━━━━━━━━━━\n"
+                "💡 <i>恢复连接后系统将自动恢复断开前的交易状态</i>"
+            )
+            tg_notify(msg)
+
+    def on_connected():
+        if state.prepared:
+            logger.info("IB Gateway 重新连接成功！")
+            if state.trader:
+                state.trader.paused = getattr(state, 'was_paused_before_disconnect', True)
+                state_str = "今日暂不交易 ⏸️" if state.trader.paused else "持续监控中 🚀"
+                msg = (
+                    "🟢 <b>[连接已恢复]</b>\n"
+                    "━━━━━━━━━━━━━━\n"
+                    "IB Gateway 重新连接成功！\n"
+                    f"机器人状态：{state_str}\n"
+                    "━━━━━━━━━━━━━━"
+                )
+                tg_notify(msg)
+
+    state.ib.disconnectedEvent += on_disconnected
+    state.ib.connectedEvent += on_connected
+
+    # 初始化各组件
+    state.signals = SignalEngine(state.ib, CONFIG)
+    state.trader = DayTrader(state.ib, CONFIG["account"], state.signals, CONFIG, notifier=tg_notify)
+    state.experience = ExperienceDB("data/experience.db")
+    state.trader.experience = state.experience  # 注入经验库引用，供 _record_exit 使用
+
+    # Agent 路由（若已提前初始化则只补 experience），必须在预热前，否则预热期间收消息会报 NoneType 错
+    if state.router is None:
+        state.router = AgentRouter()
+        state.router.memory = None
+        state.router.scheduler = state.scheduler
+    state.router.experience = state.experience
+
+    # 预热
+    logger.info("数据预热中...")
+    try:
+        ready = await asyncio.wait_for(asyncio.to_thread(state.signals.warmup), timeout=30)
+    except Exception as e:
+        logger.warning(f"信号层预热超时或失败 (周末正常): {e}")
+        ready = 0
+    logger.info(f"信号层就绪品种: {ready}/{len(CONFIG['symbols'])}")
+
+    try:
+        preheated = await asyncio.wait_for(
+            asyncio.to_thread(
+                state.trader.preheat,
+                timeout=25,
+                should_stop=lambda: state.shutting_down,
+            ),
+            timeout=30,
+        )
+    except Exception as e:
+        logger.warning(f"交易组件预热超时或失败 (周末正常): {e}")
+        preheated = False
+    logger.info(f"数据预热完成: {preheated}")
+
+    # 工具注入
+    tools.ib = state.ib
+    tools.trader = state.trader
+    tools.signals = state.signals
+    tools.experience = state.experience
+    tools.scheduler = state.scheduler
+    tools.config = CONFIG
+
+    state.prepared = True
+
+    # 启动时从 IB 同步已有持仓（防重启丢状态）
+    try:
+        state.trader.sync_positions_from_ib()
+    except Exception as e:
+        logger.warning(f"启动同步持仓失败: {e}")
+
+    logger.info("Midas 就绪")
+
+
+# ─── 定时任务 ───
+async def _fetch_and_score(symbols: list):
+    try:
+        import yfinance as yf
+        news_summaries = {}
+        for sym in symbols:
+            try:
+                news = yf.Ticker(sym).news
+                titles = []
+                for n in news[:3]:
+                    content = n.get("content", n)
+                    titles.append(content.get("title", ""))
+                news_summaries[sym] = " | ".join(titles)
+            except Exception:
+                news_summaries[sym] = "无最新新闻"
+                
+        prompt = (
+            f"今天日期 {datetime.now().strftime('%Y-%m-%d')}。\n"
+            f"请分析以下美股品种的短期情绪 bias (0-1分)，0=强烈看空，1=强烈看多。\n"
+            f"近期新闻提示：\n"
+        )
+        for sym, n in news_summaries.items():
+            prompt += f"- {sym}: {n}\n"
+        prompt += "\n返回纯 JSON 格式: {\"AAPL\": 0.6, \"TSLA\": 0.3}"
+
+        results = await asyncio.to_thread(llm.analyze_dual, prompt, 30.0)
+        
+        import json, re as _re
+        bias_map = {}
+        
+        for m_name, resp in results.items():
+            if resp:
+                parsed = llm.extract_json(resp)
+                if parsed:
+                    for sym, val in parsed.items():
+                        try:
+                            bias_map.setdefault(sym, []).append(float(val))
+                        except (ValueError, TypeError):
+                            pass
+                else:
+                    logger.warning(f"动态分析 {m_name} JSON 解析失败, 原始响应: {resp[:100]}")
+                    
+        if bias_map:
+            avg_map = {}
+            for sym, vals in bias_map.items():
+                avg = sum(vals) / len(vals)
+                state.signals.set_news_bias(sym, avg)
+                avg_map[sym] = round(avg, 2)
+            logger.info(f"动态 bias 已更新(双模型平均): {avg_map}")
+    except Exception as e:
+        logger.warning(f"动态分析失败: {e}")
+
+async def job_dynamic_bias():
+    """动态双模型 Bias 打分 (盘中每2小时触发)"""
+    if not state.prepared:
+        return
+    logger.info("开始双大模型动态 Bias 分析...")
+    await _fetch_and_score(CONFIG["symbols"])
+
+async def job_dynamic_bias_single(sym: str):
+    """单个品种异动打分"""
+    logger.info(f"开始对异动品种 {sym} 进行双模型快速评估...")
+    await _fetch_and_score([sym])
+
+
+async def job_intraday_scan():
+    """盘中信号扫描"""
+    if not state.prepared:
+        return
+    if not SignalEngine.is_market_hours():
+        return
+
+    for sym in CONFIG["symbols"]:
+        # 放量异动检测 -> 临时更新 bias
+        try:
+            bars = state.signals._get_bars(sym, 50)
+            if bars and len(bars) >= 50:
+                volumes = [b.volume for b in bars]
+                current_vol = volumes[-1]
+                sma_vol = sum(volumes[-50:]) / 50.0
+                if sma_vol > 0 and current_vol > sma_vol * 3.0:
+                    # 避免对同一只股票过于频繁触发
+                    last_bias_time = getattr(state.signals, f"_last_bias_{sym}", 0)
+                    if time.time() - last_bias_time > 1800:  # 30 分钟内不重复触发
+                        setattr(state.signals, f"_last_bias_{sym}", time.time())
+                        logger.info(f"{sym} 盘中放量异动 (当前: {current_vol}, 均量: {sma_vol:.0f})，触发双模型实时评估...")
+                        state.background_tasks.create(
+                            job_dynamic_bias_single(sym),
+                            name=f"dynamic-bias-{sym}",
+                        )
+        except Exception as e:
+            logger.warning(f"放量检测异常: {e}")
+
+        result = state.signals.evaluate(sym)
+        score = result.get("score", 0)
+
+        if score >= 0.70:
+            # 强信号 → 通知 + 自动开仓
+            msg = state.trader.execute_signal(sym, "long", f"信号分数 {score:.2f}")
+            logger.info(f"强买入信号: {msg}")
+
+            # RAG 辅助：记录场景向量，供后续检索
+            scene_text = f"{sym} score={score:.3f} layers={result.get('layers', {})}"
+            state.experience.record_trade({
+                "symbol": sym,
+                "direction": "long",
+                "entry_time": datetime.now().isoformat(),
+                "entry_price": 0,
+                "reason": scene_text,
+                "scene_vector": scene_text,
+            })
+
+        elif score >= 0.50:
+            logger.info(f"弱信号 {sym}: {score:.3f}")
+
+    # 移动止损更新
+    state.trader.update_trailing_stops()
+
+    # 风控检查
+    state.trader.check_daily_stop()
+
+    # 尾盘强平（使用美东时间判断）
+    et_now = SignalEngine.et_now()
+    if et_now.time() >= dtime(15, 50) and state.trader.open_trades:
+        logger.warning("尾盘强平")
+        state.trader.force_exit_all()
+
+
+async def job_daily_review():
+    """盘后复盘 (16:30)"""
+    if not state.prepared:
+        return
+    
+    # 记录当日总盈亏
+    today = datetime.now().strftime('%Y-%m-%d')
+    pnl = state.trader.daily_pnl
+    summary = state.experience.get_pnl_summary(days=1)
+    win_rate_str = summary.get("win_rate", "0%").strip('%')
+    win_rate = float(win_rate_str) / 100 if win_rate_str else 0.0
+    total_trades = summary.get("total_trades", 0)
+    symbols = summary.get("symbols", [])
+    symbols_str = ", ".join(symbols) if symbols else "无"
+    
+    state.experience.record_daily_pnl(today, pnl, total_trades, win_rate)
+    
+    try:
+        review = await asyncio.to_thread(state.router.daily_review_with_llm)
+    except Exception as e:
+        review = f"复盘生成失败: {e}"
+        
+    logger.info(f"盘后复盘: {review[:200]}...")
+    
+    emoji = "🟩" if pnl > 0 else "🟥"
+    formatted_review = tg_html(review)
+    msg = (
+        f"📝 <b>[Midas 盘后复盘与总结]</b>\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"今日总盈亏：${pnl:+.2f} {emoji}\n"
+        f"今日交易笔数：{total_trades} 笔\n"
+        f"今日胜率：{win_rate*100:.1f}%\n"
+        f"今日交易标的：{symbols_str}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"{formatted_review}"
+    )
+    
+    # 推送到 Telegram
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if state.tg_app and chat_id:
+        try:
+            await state.tg_app.bot.send_message(chat_id=chat_id, text=msg, parse_mode='HTML')
+        except Exception as e:
+            logger.warning(f"盘后复盘推送失败: {e}")
+
+async def job_morning_card():
+    """早盘交互卡片 (09:15)"""
+    if not state.prepared or not state.tg_app:
+        return
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not chat_id:
+        return
+        
+    try:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        
+        balance = state.trader._get_balance()
+        status = "🟢 正常" if state.ib.isConnected() else "🔴 未连接"
+        
+        msg = (
+            f"🌅 <b>[Midas 早盘播报]</b>\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"当前总资金：${balance:,.2f}\n"
+            f"IB Gateway：{status}\n"
+            f"风控最大日损：{CONFIG.get('risk', CONFIG).get('max_daily_loss_pct', 0.03)*100:.0f}%\n"
+            f"━━━━━━━━━━━━━━\n"
+            f"请确认是否开启今天的自动交易："
+        )
+        
+        keyboard = [
+            [
+                InlineKeyboardButton("✅ 启动今日交易", callback_data="start_trade"),
+                InlineKeyboardButton("⏸️ 今日暂不交易", callback_data="pause_trade")
+            ]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        
+        await state.tg_app.bot.send_message(
+            chat_id=chat_id, 
+            text=msg, 
+            reply_markup=reply_markup,
+            parse_mode='HTML'
+        )
+    except Exception as e:
+        logger.warning(f"发送早盘卡片失败: {e}")
+
+
+async def job_weekly_weights():
+    """周度权重调整 (周六 12:00)"""
+    if not state.prepared:
+        return
+
+    # 最小样本量检查
+    summary = state.experience.get_pnl_summary(days=7)
+    total_trades = summary.get("total_trades", 0)
+    if total_trades < 20:
+        logger.info(f"周度权重调整跳过: 近7天仅 {total_trades} 笔交易，最低需要 20 笔")
+        return
+
+    stats = state.experience.get_strategy_weights_stats()
+    suggested = stats.get("suggested_weights", {})
+    logger.info(f"周度权重建议: {suggested}")
+
+    current_w = state.signals.WEIGHTS
+    # 平滑过渡：新权重 = 0.7 * 当前 + 0.3 * 建议
+    new_weights = {}
+    for k in current_w:
+        new_weights[k] = round(0.7 * current_w[k] + 0.3 * suggested.get(k, current_w[k]), 4)
+
+    state.signals.WEIGHTS = new_weights
+    logger.info(f"权重已更新: {new_weights}")
+
+
+import html
+import re
+
+def tg_html(text: str) -> str:
+    text = html.escape(text)
+    # Code blocks
+    text = re.sub(r'```(?:\w+)?\n(.*?)\n?```', r'<pre><code>\1</code></pre>', text, flags=re.DOTALL)
+    text = re.sub(r'```(.*?)```', r'<pre><code>\1</code></pre>', text, flags=re.DOTALL)
+    # Inline code
+    text = re.sub(r'`(.*?)`', r'<code>\1</code>', text, flags=re.DOTALL)
+    # Bold
+    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text, flags=re.DOTALL)
+    # Italic (ignores bullet points by checking spaces)
+    text = re.sub(r'(?<!\*)\*(?!\s|\*)(.*?)(?<!\s|\*)\*(?!\*)', r'<i>\1</i>', text, flags=re.DOTALL)
+    # Bullet points (convert * to •)
+    text = re.sub(r'^\s*\*\s+', '• ', text, flags=re.MULTILINE)
+    text = re.sub(r'^\s*-\s+', '• ', text, flags=re.MULTILINE)
+    # Headers (convert # to bold)
+    text = re.sub(r'^\s*#{1,3}\s+(.*)$', r'<b>\1</b>', text, flags=re.MULTILINE)
+    return text
+
+# ─── Telegram Bot ───
+async def start_tg_bot():
+    """启动 Telegram Bot（可选）"""
+    try:
+        from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+        from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters
+
+        tg_token = os.getenv("TELEGRAM_BOT_TOKEN")
+        if not tg_token:
+            logger.info("未设置 TELEGRAM_BOT_TOKEN，跳过 Telegram")
+            return
+
+        async def handle_message(update: Update, context):
+            text = update.message.text
+            chat_id = update.effective_chat.id
+            
+            # 白名单检查
+            if not is_allowed_telegram_chat(chat_id):
+                logger.warning(f"拒绝非白名单用户的 Telegram 访问: {chat_id}")
+                return
+
+            async def keep_typing():
+                try:
+                    while True:
+                        await context.bot.send_chat_action(chat_id=chat_id, action='typing')
+                        await asyncio.sleep(4)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+
+            typing_task = asyncio.create_task(keep_typing())
+
+            try:
+                reply = await asyncio.to_thread(state.router.process, text)
+            finally:
+                typing_task.cancel()
+                await asyncio.gather(typing_task, return_exceptions=True)
+
+            formatted = tg_html(reply)
+            try:
+                await update.message.reply_text(formatted, parse_mode='HTML')
+            except Exception as e:
+                logger.warning(f"HTML parse error: {e}")
+                await update.message.reply_text(reply, parse_mode=None)
+
+        async def handle_callback(update: Update, context):
+            query = update.callback_query
+            chat_id = update.effective_chat.id
+            
+            # 白名单检查
+            if not is_allowed_telegram_chat(chat_id):
+                logger.warning(f"拒绝非白名单用户的 Telegram 回调访问: {chat_id}")
+                await query.answer("无权操作", show_alert=True)
+                return
+
+            await query.answer()
+            logger.info(f"收到 Telegram 按钮点击: {query.data}")
+            if query.data == "start_trade":
+                state.trader.paused = False
+                logger.info("已切换为允许交易状态")
+                await query.edit_message_text(text=f"{query.message.text}\n\n✅ 机器人状态：已启动今日交易 🚀")
+            elif query.data == "pause_trade":
+                state.trader.paused = True
+                logger.info("已切换为暂停交易状态")
+                await query.edit_message_text(text=f"{query.message.text}\n\n⏸️ 机器人状态：今日暂不交易")
+
+        app = Application.builder().token(tg_token).build()
+        state.tg_app = app
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+        app.add_handler(CallbackQueryHandler(handle_callback))
+        await app.initialize()
+        await app.start()
+        await app.updater.start_polling()
+        logger.info("Telegram Bot 已启动")
+    except ImportError:
+        logger.info("python-telegram-bot 未安装，跳过 Telegram")
+    except Exception as e:
+        logger.warning(f"Telegram Bot 启动失败: {e}")
+
+
+# ─── Scheduler 配置 ───
+def setup_scheduler():
+    sched = AsyncIOScheduler(timezone="America/New_York")
+
+    # 动态 bias 分析 (每 2 小时)
+    sched.add_job(
+        job_dynamic_bias,
+        CronTrigger(hour="9,11,13,15", minute=0, day_of_week="mon-fri"),
+        id="dynamic_bias",
+        name="动态Bias分析",
+        replace_existing=True,
+    )
+
+    # 盘中扫描 (9:35-15:50, 每5分钟)
+    sched.add_job(
+        job_intraday_scan,
+        IntervalTrigger(minutes=5),
+        id="intraday_scan",
+        name="盘中扫描",
+        replace_existing=True,
+    )
+
+    # 盘后复盘 (16:30)
+    sched.add_job(
+        job_daily_review,
+        CronTrigger(hour=16, minute=30, day_of_week="mon-fri"),
+        id="daily_review",
+        name="盘后复盘",
+        replace_existing=True,
+    )
+
+    # 早盘互动卡片 (08:15)
+    sched.add_job(
+        job_morning_card,
+        CronTrigger(hour=8, minute=15, day_of_week="mon-fri"),
+        id="morning_card",
+        name="早盘卡片",
+        replace_existing=True,
+    )
+
+    # 周度调权 (周六 12:00)
+    sched.add_job(
+        job_weekly_weights,
+        CronTrigger(hour=12, minute=0, day_of_week="sat"),
+        id="weekly_weights",
+        name="周度调权",
+        replace_existing=True,
+    )
+
+    return sched
+
+
+# ─── 优雅退出 ───
+async def shutdown():
+    if state.shutdown_complete:
+        return
+    state.shutting_down = True
+    logger.info("正在关闭 Midas...")
+    if state.trader and state.trader.open_trades:
+        logger.warning("退出时保留现有 broker 订单与持仓（不自动强平）")
+
+    if state.scheduler and state.scheduler.running:
+        state.scheduler.shutdown(wait=False)
+
+    await state.background_tasks.drain(timeout=2.0)
+
+    if state.ib and state.ib.isConnected():
+        state.ib.disconnect()
+
+    if state.tg_app:
+        operations = []
+        if state.tg_app.updater:
+            operations.append(("updater", state.tg_app.updater.stop, 4.0))
+        operations.extend([
+            ("application", state.tg_app.stop, 2.0),
+            ("resources", state.tg_app.shutdown, 2.0),
+        ])
+        for label, operation, timeout in operations:
+            try:
+                await asyncio.wait_for(operation(), timeout=timeout)
+            except Exception as exc:
+                logger.warning("Telegram %s 关闭异常: %s", label, exc)
+
+    state.shutdown_complete = True
+    logger.info("Midas 已关闭")
+
+
+def handle_signal(sig, frame):
+    logger.info(f"收到信号 {sig}，退出...")
+    state.shutting_down = True
+    if state.stop_event:
+        state.stop_event.set()
+
+
+# ─── 主入口 ───
+async def main():
+    # 创建必要目录
+    os.makedirs("logs", exist_ok=True)
+    os.makedirs("data", exist_ok=True)
+    state.stop_event = asyncio.Event()
+    update_heartbeat()
+
+    # Systemd 信号处理
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    # 调度器
+    state.scheduler = setup_scheduler()
+
+    # Router 提前初始化（Telegram Bot 需要它，不依赖 IB/预热）
+    state.router = AgentRouter()
+    state.router.memory = None
+    state.router.scheduler = state.scheduler
+
+    # Telegram Bot 先启动（与核心预热并行，周末也能立刻响应）
+    print("DEBUG: 启动 Telegram Bot...", flush=True)
+    tg_task = asyncio.create_task(start_tg_bot())
+
+    try:
+        await init_core()
+    except Exception as e:
+        logger.error(f"核心初始化失败: {e}")
+        return
+    if state.shutting_down:
+        await shutdown()
+        return
+
+    # 启动定时任务
+    print("DEBUG: 启动调度器...", flush=True)
+    state.scheduler.start()
+    print("DEBUG: 调度器已启动", flush=True)
+    logger.info("调度器已启动")
+
+    # 等 Telegram Bot 就绪
+    await tg_task
+    print("DEBUG: Telegram Bot 完成", flush=True)
+
+
+    print("DEBUG: 进入主循环", flush=True)
+    # 保持主循环运行
+    logger.info("Midas 运行中，按 Ctrl+C 退出")
+    _last_reset_date = datetime.now().strftime('%Y-%m-%d')
+    try:
+        while not state.shutting_down:
+            try:
+                await asyncio.wait_for(state.stop_event.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                pass
+            if state.shutting_down:
+                break
+            update_heartbeat()
+            
+            # 自动重连检查
+            if state.prepared and not state.ib.isConnected():
+                logger.error("检测到 IB 连接断开，尝试重连...")
+                try:
+                    await state.ib.connectAsync(
+                        host=os.getenv("IBKR_HOST", "127.0.0.1"),
+                        port=int(os.getenv("IBKR_PORT", str(CONFIG.get("ib_port", 4002)))),
+                        clientId=int(os.getenv("IBKR_CLIENT_ID", str(CONFIG.get("ib_client_id", 1)))),
+                    )
+                except Exception as e:
+                    logger.error(f"重连失败: {e}")
+
+            # 检查是否需要日重置（用日期比较，确保每天恰好重置一次）
+            today = datetime.now().strftime('%Y-%m-%d')
+            if today != _last_reset_date:
+                _last_reset_date = today
+                state.trader.daily_pnl = 0.0
+                state.trader.daily_start_balance = 0.0
+                state.trader.paused = True  # 每天重置为暂停，需手动启动
+                state.signals.clear_news_bias()
+                logger.info(f"日重置完成: {today}")
+
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await shutdown()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

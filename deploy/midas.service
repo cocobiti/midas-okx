@@ -1,0 +1,39 @@
+[Unit]
+Description=Midas - 美股日内波段交易 Agent
+After=network.target ibgateway.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/midas
+UMask=0077
+Environment="PATH=/opt/midas/venv/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-/opt/midas/.env
+
+ExecStartPre=/bin/bash -c "mkdir -p /opt/midas/logs /opt/midas/data"
+ExecStartPre=/usr/bin/touch /opt/midas/data/heartbeat
+ExecStart=/opt/midas/venv/bin/python main.py
+
+# 重启策略
+Restart=on-failure
+RestartSec=10
+
+# 资源限制
+MemoryMax=1G
+CPUQuota=150%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+# 日志
+StandardOutput=append:/opt/midas/logs/midas.stdout.log
+StandardError=append:/opt/midas/logs/midas.stderr.log
+
+# Kill 信号（先 SIGTERM 优雅退出，15s 后 SIGKILL）
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target
