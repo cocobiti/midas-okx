@@ -63,6 +63,12 @@ IEX 只覆盖一个交易所，不是全市场 SIP/NBBO；成交量、K 线和�
 或 IBKR 全市场实时行情。若改回 `data.provider: yahoo`，它只能作为信号数据，实盘不会用
 Yahoo 报价兜底下单。
 
+盘前新闻和 Telegram 的 `search_market_news` 工具同样读取 Alpaca News API，不再依赖
+Yahoo 新闻接口。Agent 添加自选股前会校验 Alpaca 双边报价；移除自选股时若 IBKR 或本地
+仍有该股票的持仓/活动订单会拒绝执行。模拟盘风控修改会写入当前 `MIDAS_CONFIG` 指向的
+文件，写入过程保留 YAML 注释并采用原子替换；数值越界、止盈不大于止损或配置损坏时会
+拒绝修改。实盘模式下仍禁止 Agent 动态修改风控。
+
 ## 测试
 
 普通测试不会向 IBKR 发单：

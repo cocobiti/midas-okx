@@ -28,14 +28,6 @@ from core.safety import RuntimeSafety
 logger = logging.getLogger("midas")
 
 
-def validate_account_mode(account: str, paper_only: bool = True) -> None:
-    """Fail closed when a paper-only deployment is connected to a live account."""
-    if not account:
-        raise ValueError("IB 未返回可用账户")
-    if paper_only and not account.upper().startswith("D"):
-        raise ValueError(f"拒绝连接非模拟账户: {account}")
-
-
 @dataclass
 class Position:
     symbol: str
@@ -114,6 +106,8 @@ class DayTrader:
         self.max_total_exposure = float(risk_conf.get("max_total_exposure_usd", 0) or 0)
         self.max_daily_loss_usd = float(risk_conf.get("max_daily_loss_usd", 0) or 0)
         self.max_daily_orders = int(risk_conf.get("max_daily_order_count", 0) or 0)
+        self.stop_loss_pct = float(risk_conf.get("stop_loss_pct", 0.005))
+        self.take_profit_pct = float(risk_conf.get("take_profit_pct", 0.010))
         execution_conf = config.get("execution", {})
         self.rth_only = bool(config.get("data", {}).get("rth_only", True))
         self.max_quote_age_seconds = float(execution_conf.get("max_quote_age_seconds", 15))
@@ -639,8 +633,8 @@ class DayTrader:
             sl_dist = atr * 2.0
             tp_dist = atr * 4.0
         else:
-            sl_dist = price * 0.005
-            tp_dist = price * 0.010
+            sl_dist = price * self.stop_loss_pct
+            tp_dist = price * self.take_profit_pct
 
         # 计算止损止盈价格
         if direction == "long":

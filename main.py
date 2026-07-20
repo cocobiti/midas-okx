@@ -37,6 +37,7 @@ from ib_insync import IB
 
 from core.signals import ET, SignalEngine
 from core.trader import DayTrader
+from core.config_store import load_config
 from core.safety import load_runtime_safety, masked_account, validate_runtime_safety
 from core.tasks import BackgroundTaskManager
 from core.rag import ExperienceDB
@@ -61,22 +62,8 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 
 # ─── 配置 ───
-try:
-    import yaml
-    CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        CONFIG = yaml.safe_load(f)
-except Exception:
-    CONFIG = {
-        "symbols": ["AAPL", "TSLA", "NVDA", "MSFT", "QQQ", "SPY", "AMD", "META", "GOOGL", "AMZN"],
-        "ib_port": 4002,
-        "ib_client_id": 1,
-        "account": "",
-        "max_position_pct": 0.01,
-        "max_daily_loss_pct": 0.03,
-        "max_concurrent_positions": 3,
-        "warmup_bars": 50,
-    }
+CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
+CONFIG = load_config(CONFIG_PATH)
 
 RUNTIME = load_runtime_safety(CONFIG)
 MARKET_DATA_TYPE = 1 if RUNTIME.is_live else int(
@@ -330,6 +317,7 @@ async def init_core():
     tools.experience = state.experience
     tools.scheduler = state.scheduler
     tools.config = CONFIG
+    tools.config_path = CONFIG_PATH
 
     state.prepared = True
 
@@ -345,18 +333,35 @@ async def init_core():
 # ─── 定时任务 ───
 async def _fetch_and_score(symbols: list):
     try:
-        import yfinance as yf
-        news_summaries = {}
-        for sym in symbols:
-            try:
-                news = yf.Ticker(sym).news
-                titles = []
-                for n in news[:3]:
-                    content = n.get("content", n)
-                    titles.append(content.get("title", ""))
-                news_summaries[sym] = " | ".join(titles)
-            except Exception:
-                news_summaries[sym] = "无最新新闻"
+        normalized = [str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()]
+        try:
+            articles = await asyncio.to_thread(
+                state.signals.market_news,
+                normalized,
+                min(50, max(10, len(normalized) * 3)),
+            )
+        except Exception as exc:
+            for sym in normalized:
+                state.signals.set_news_bias(sym, 0.5)
+            logger.warning("Alpaca 新闻获取失败，相关品种新闻层已置为中性: %s", exc)
+            return
+
+        title_map = {sym: [] for sym in normalized}
+        for article in articles:
+            for sym in article.symbols:
+                if sym in title_map and len(title_map[sym]) < 3:
+                    title_map[sym].append(article.headline)
+        news_summaries = {
+            sym: " | ".join(titles)
+            for sym, titles in title_map.items()
+            if titles
+        }
+        for sym in normalized:
+            if sym not in news_summaries:
+                state.signals.set_news_bias(sym, 0.5)
+        if not news_summaries:
+            logger.info("Alpaca 未返回相关品种新闻，新闻层保持中性")
+            return
                 
         prompt = (
             f"今天日期 {new_york_date()}。\n"
@@ -605,11 +610,15 @@ def tg_html(text: str) -> str:
     text = re.sub(r'```(?:\w+)?\n(.*?)\n?```', r'<pre><code>\1</code></pre>', text, flags=re.DOTALL)
     text = re.sub(r'```(.*?)```', r'<pre><code>\1</code></pre>', text, flags=re.DOTALL)
     # Inline code
-    text = re.sub(r'`(.*?)`', r'<code>\1</code>', text, flags=re.DOTALL)
+    text = re.sub(r'`([^`\n]+)`', r'<code>\1</code>', text)
     # Bold
-    text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', text, flags=re.DOTALL)
+    text = re.sub(r'\*\*([^\n]+?)\*\*', r'<b>\1</b>', text)
     # Italic (ignores bullet points by checking spaces)
-    text = re.sub(r'(?<!\*)\*(?!\s|\*)(.*?)(?<!\s|\*)\*(?!\*)', r'<i>\1</i>', text, flags=re.DOTALL)
+    text = re.sub(
+        r'(?<!\*)\*(?!\s|\*)([^\n]*?)(?<!\s|\*)\*(?!\*)',
+        r'<i>\1</i>',
+        text,
+    )
     # Bullet points (convert * to •)
     text = re.sub(r'^\s*\*\s+', '• ', text, flags=re.MULTILINE)
     text = re.sub(r'^\s*-\s+', '• ', text, flags=re.MULTILINE)

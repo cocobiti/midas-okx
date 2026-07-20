@@ -231,6 +231,17 @@ class AgentRouter:
             AGENT_SOUL
             + f"\n\n当前运行时长: {int((time.time() - self._start_time) / 3600)} 小时"
         )
+        if tools.config:
+            risk = tools.config.get("risk", {})
+            schedule = tools.config.get("schedule", {})
+            prompt += (
+                "\n\n## 当前生效规则（以此为准）\n"
+                f"- 单笔最大名义仓位：{float(risk.get('max_position_pct', 0)) * 100:.3f}%\n"
+                f"- 日内最大亏损：{float(risk.get('max_daily_loss_pct', 0)) * 100:.3f}%\n"
+                f"- 最大同时持仓：{int(risk.get('max_concurrent_positions', 0))} 笔\n"
+                f"- 新开仓开始：{schedule.get('entry_start', '9:35')} ET\n"
+                f"- 收盘前 {int(schedule.get('force_exit_minutes_before_close', 10))} 分钟强制退出"
+            )
         if self.memory and self.memory.long_summaries:
             prompt += "\n\n## 历史对话摘要\n" + "\n".join(self.memory.long_summaries[-5:])
         return prompt

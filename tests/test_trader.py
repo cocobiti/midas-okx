@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 asyncio.set_event_loop(asyncio.new_event_loop())
 
-from core.trader import DayTrader, Position, validate_account_mode
+from core.trader import DayTrader, Position
 from core.safety import RuntimeSafety
 
 
@@ -258,12 +258,6 @@ class TraderTests(unittest.TestCase):
         self.trader.notifier = messages.append
         self.trader._notify("hello")
         self.assertEqual(messages, ["hello"])
-
-    def test_paper_only_account_guard(self):
-        validate_account_mode("DU123", True)
-        with self.assertRaises(ValueError):
-            validate_account_mode("U123", True)
-        validate_account_mode("U123", False)
 
     def test_preheat_honors_shutdown_request(self):
         started = __import__("time").monotonic()

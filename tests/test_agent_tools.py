@@ -1,6 +1,9 @@
 import json
 import os
+import tempfile
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault("MIMO_API_KEY", "test-key")
@@ -30,8 +33,34 @@ class FakeIB:
 
 
 class FakeSignals:
+    def __init__(self):
+        self.watched = ["AAPL"]
+        self.quote = SimpleNamespace(bid=100.0, ask=100.1)
+
     def evaluate(self, symbol):
         return {"symbol": symbol, "score": 0.5}
+
+    def latest_quote(self, symbol):
+        return self.quote
+
+    def market_news(self, symbols, limit=5):
+        return [SimpleNamespace(
+            headline="Example news",
+            source="benzinga",
+            created_at=datetime(2026, 7, 20, tzinfo=timezone.utc),
+            symbols=tuple(symbols),
+        )]
+
+
+class FakeTrader:
+    live_mode = False
+
+    def __init__(self):
+        self.open_trades = {}
+        self.max_position_pct = 0.01
+
+    def _broker_symbol_conflict(self, symbol):
+        return ""
 
 
 class AgentToolTests(unittest.TestCase):
@@ -49,6 +78,85 @@ class AgentToolTests(unittest.TestCase):
         executor.signals = FakeSignals()
         result = json.loads(executor.tool_market_scan({"symbols": "aapl, msft"}))
         self.assertEqual([item["symbol"] for item in result], ["AAPL", "MSFT"])
+
+    def _configured_executor(self):
+        temporary = tempfile.TemporaryDirectory()
+        path = Path(temporary.name) / "custom.yaml"
+        path.write_text(
+            "# keep me\n"
+            "symbols:\n  - AAPL\n"
+            "risk:\n"
+            "  max_position_pct: 0.01\n"
+            "  stop_loss_pct: 0.005\n"
+            "  take_profit_pct: 0.01\n",
+            encoding="utf-8",
+        )
+        executor = ToolExecutor()
+        executor.config_path = str(path)
+        executor.config = {
+            "symbols": ["AAPL"],
+            "risk": {
+                "max_position_pct": 0.01,
+                "stop_loss_pct": 0.005,
+                "take_profit_pct": 0.01,
+            },
+        }
+        executor.signals = FakeSignals()
+        executor.trader = FakeTrader()
+        return temporary, path, executor
+
+    def test_add_symbol_uses_active_config_and_preserves_comments(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+        result = executor.tool_add_symbol({"symbol": "msft"})
+        self.assertIn("已验证", result)
+        self.assertEqual(executor.config["symbols"], ["AAPL", "MSFT"])
+        self.assertIn("# keep me", path.read_text(encoding="utf-8"))
+
+    def test_add_symbol_rejects_non_finite_quote(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+        executor.signals.quote = SimpleNamespace(bid=float("nan"), ask=100.1)
+        before = path.read_text(encoding="utf-8")
+        result = executor.tool_add_symbol({"symbol": "MSFT"})
+        self.assertIn("拒绝添加", result)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_remove_symbol_rejects_an_open_position(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+        executor.trader.open_trades["AAPL"] = object()
+        result = executor.tool_remove_symbol({"symbol": "AAPL"})
+        self.assertIn("拒绝移除", result)
+        self.assertIn("AAPL", path.read_text(encoding="utf-8"))
+
+    def test_risk_update_rejects_out_of_range_without_mutation(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+        before = path.read_text(encoding="utf-8")
+        result = executor.tool_set_risk_params({"max_position_pct": 0.9})
+        self.assertIn("拒绝修改", result)
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+    def test_valid_risk_update_persists_and_syncs_runtime(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+        result = executor.tool_set_risk_params({
+            "max_position_pct": 0.02,
+            "max_concurrent_positions": 3,
+        })
+        self.assertIn("原子保存", result)
+        self.assertEqual(executor.config["risk"]["max_position_pct"], 0.02)
+        self.assertEqual(executor.trader.max_position_pct, 0.02)
+        self.assertEqual(executor.trader.max_concurrent, 3)
+        self.assertIn("max_concurrent_positions: 3", path.read_text(encoding="utf-8"))
+
+    def test_market_news_uses_signal_provider(self):
+        executor = ToolExecutor()
+        executor.signals = FakeSignals()
+        result = executor.tool_search_market_news({"symbol": "AAPL"})
+        self.assertIn("Example news", result)
+        self.assertIn("benzinga", result)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,14 @@ class MarketBar:
     volume: int
 
 
+@dataclass(frozen=True)
+class MarketNews:
+    headline: str
+    source: str
+    created_at: datetime
+    symbols: tuple[str, ...]
+
+
 def _parse_timestamp(value: str) -> datetime:
     if not value:
         raise MarketDataError("行情响应缺少时间戳")
@@ -218,3 +226,37 @@ class AlpacaMarketData:
             if min(bar.open, bar.high, bar.low, bar.close) > 0:
                 bars.append(bar)
         return bars
+
+    def news(self, symbols: Iterable[str], *, limit: int = 50) -> list[MarketNews]:
+        normalized = self._normalize_symbols(symbols)
+        if not normalized:
+            return []
+        payload = self._get_json(
+            "/v1beta1/news",
+            {
+                "symbols": ",".join(normalized),
+                "limit": min(50, max(1, int(limit))),
+                "sort": "desc",
+                "include_content": "false",
+                "exclude_contentless": "false",
+            },
+        )
+        articles = []
+        for raw in payload.get("news") or []:
+            if not isinstance(raw, dict):
+                continue
+            headline = str(raw.get("headline") or "").strip()
+            if not headline:
+                continue
+            try:
+                created_at = _parse_timestamp(str(raw.get("created_at") or ""))
+            except MarketDataError:
+                continue
+            article_symbols = tuple(self._normalize_symbols(raw.get("symbols") or []))
+            articles.append(MarketNews(
+                headline=headline,
+                source=str(raw.get("source") or "未知来源").strip(),
+                created_at=created_at,
+                symbols=article_symbols,
+            ))
+        return articles

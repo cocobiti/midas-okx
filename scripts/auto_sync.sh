@@ -31,7 +31,6 @@ SYNC_PATHS=(
   main.py
   requirements.txt
   scripts
-  signals.py
   tests
 )
 git add -A -- "${SYNC_PATHS[@]}"

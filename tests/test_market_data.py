@@ -67,6 +67,22 @@ class AlpacaMarketDataTests(unittest.TestCase):
         self.assertNotIn("sensitive-key", message)
         self.assertNotIn("sensitive-secret", message)
 
+    def test_news_parses_headline_source_and_symbols(self):
+        client = FakeClient([FakeResponse(200, {
+            "news": [{
+                "headline": "Example headline",
+                "source": "benzinga",
+                "created_at": "2026-07-20T12:00:00Z",
+                "symbols": ["AAPL", "MSFT"],
+            }]
+        })])
+        data = AlpacaMarketData("key", "secret", client=client)
+        news = data.news(["AAPL", "MSFT"], limit=5)
+        self.assertEqual(len(news), 1)
+        self.assertEqual(news[0].headline, "Example headline")
+        self.assertEqual(news[0].symbols, ("AAPL", "MSFT"))
+        self.assertIn("/v1beta1/news", client.calls[0][0])
+
     def test_credentials_are_required(self):
         with self.assertRaises(MarketDataError):
             AlpacaMarketData("", "")

@@ -341,6 +341,11 @@ class SignalEngine:
             raise MarketDataError("未配置外部实时行情源")
         return self.market_data.latest_quote(symbol)
 
+    def market_news(self, symbols: list, limit: int = 50):
+        if not self.market_data:
+            raise MarketDataError("未配置 Alpaca 新闻源")
+        return self.market_data.news(symbols, limit=limit)
+
     def evaluate(self, symbol: str) -> dict:
         now = self.et_now()
         if not self.is_market_hours(now):

@@ -10,11 +10,15 @@
 import json
 import asyncio
 import concurrent.futures
+import math
+import os
+import re
 import time
 from datetime import datetime
 from typing import Optional
 
 from core.account import get_account_metrics
+from core.config_store import ConfigError, ConfigStore
 
 
 class ToolExecutor:
@@ -34,7 +38,25 @@ class ToolExecutor:
         self.web_search = None
         self.scanner = None   # MarketScanner
         self.config = None    # 挂载全局配置
+        self.config_path = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
         self.event_loop = None
+
+    @staticmethod
+    def _normalize_symbol(raw_symbol) -> str:
+        symbol = str(raw_symbol or "").strip().upper()
+        if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
+            raise ConfigError("股票代码格式无效")
+        return symbol
+
+    def _replace_runtime_config(self, updated: dict) -> None:
+        self.config.clear()
+        self.config.update(updated)
+        if self.signals:
+            self.signals.config = self.config
+            self.signals.watched = list(self.config.get("symbols", []))
+
+    def _config_store(self) -> ConfigStore:
+        return ConfigStore(self.config_path)
 
     def bind_event_loop(self, loop) -> None:
         self.event_loop = loop
@@ -212,46 +234,49 @@ class ToolExecutor:
     def tool_add_symbol(self, args: dict) -> str:
         if not self.config or not self.signals:
             return "配置或信号引擎未初始化"
-        symbol = args.get("symbol", "").upper()
-        if not symbol:
-            return "缺少品种代码"
+        try:
+            symbol = self._normalize_symbol(args.get("symbol"))
+        except ConfigError as exc:
+            return f"拒绝添加股票：{exc}"
         
         if symbol in self.config.get("symbols", []):
             return f"{symbol} 已在关注列表中"
             
-        self.config.setdefault("symbols", []).append(symbol)
-        if symbol not in self.signals.watched:
-            self.signals.watched.append(symbol)
-            
         try:
-            import yaml
-            with open("config/strategy.yaml", "w") as f:
-                yaml.dump(self.config, f, allow_unicode=True, default_flow_style=False)
-            return f"已成功添加品种 {symbol} 并保存配置"
+            quote = self.signals.latest_quote(symbol)
+            bid = float(getattr(quote, "bid", 0) or 0) if quote else 0.0
+            ask = float(getattr(quote, "ask", 0) or 0) if quote else 0.0
+            if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask <= 0:
+                return f"拒绝添加 {symbol}：Alpaca 暂无有效双边报价"
+            updated = self._config_store().add_symbol(symbol)
+            self._replace_runtime_config(updated)
+            return f"已验证 Alpaca 行情并添加 {symbol}，下一轮扫描生效"
         except Exception as e:
-            return f"添加成功但保存配置失败: {e}"
+            return f"添加 {symbol} 失败，配置未改变: {e}"
 
     def tool_remove_symbol(self, args: dict) -> str:
         if not self.config or not self.signals:
             return "配置或信号引擎未初始化"
-        symbol = args.get("symbol", "").upper()
-        if not symbol:
-            return "缺少品种代码"
+        try:
+            symbol = self._normalize_symbol(args.get("symbol"))
+        except ConfigError as exc:
+            return f"拒绝移除股票：{exc}"
             
         if symbol not in self.config.get("symbols", []):
             return f"{symbol} 不在关注列表中"
             
-        self.config["symbols"].remove(symbol)
-        if symbol in self.signals.watched:
-            self.signals.watched.remove(symbol)
-            
+        if self.trader:
+            if symbol in self.trader.open_trades:
+                return f"拒绝移除 {symbol}：当前存在本地持仓"
+            conflict = self.trader._broker_symbol_conflict(symbol)
+            if conflict:
+                return f"拒绝移除 {symbol}：{conflict}"
         try:
-            import yaml
-            with open("config/strategy.yaml", "w") as f:
-                yaml.dump(self.config, f, allow_unicode=True, default_flow_style=False)
-            return f"已成功移除品种 {symbol} 并保存配置"
+            updated = self._config_store().remove_symbol(symbol)
+            self._replace_runtime_config(updated)
+            return f"已移除 {symbol}，下一轮扫描生效"
         except Exception as e:
-            return f"移除成功但保存配置失败: {e}"
+            return f"移除 {symbol} 失败，配置未改变: {e}"
 
     # ─── 新增：风控参数管理 ───
     def tool_set_risk_params(self, args: dict) -> str:
@@ -260,35 +285,37 @@ class ToolExecutor:
         if self.trader and getattr(self.trader, "live_mode", False):
             return "实盘禁止通过 Agent 修改风控；请人工修改配置并重启核验"
             
-        risk = self.config.setdefault("risk", {})
-        updates = []
-        for key in [
+        requested = {
+            key: args[key]
+            for key in [
             "max_daily_loss_pct", "max_daily_loss_usd", "stop_loss_pct",
             "take_profit_pct", "max_position_pct", "max_order_notional_usd",
             "max_total_exposure_usd", "max_daily_order_count",
             "max_concurrent_positions",
-        ]:
-            if key in args:
-                val = args[key]
-                risk[key] = val
-                updates.append(f"{key}={val}")
-                
-        if not updates:
-            return "未提供有效的风控参数修改项"
-            
+            ]
+            if key in args
+        }
         try:
-            import yaml
-            with open("config/strategy.yaml", "w") as f:
-                yaml.dump(self.config, f, allow_unicode=True, default_flow_style=False)
-            
-            # 同步更新到运行中的实例
+            updated, applied = self._config_store().update_risk(requested)
+            self._replace_runtime_config(updated)
             if self.trader:
-                if "max_daily_loss_pct" in args: self.trader.max_daily_loss_pct = args["max_daily_loss_pct"]
-                if "max_position_pct" in args: self.trader.max_position_pct = args["max_position_pct"]
-            
-            return f"风控参数已更新并同步至运行实例，保存配置: {', '.join(updates)}"
+                runtime_fields = {
+                    "max_daily_loss_pct": "max_daily_loss_pct",
+                    "max_daily_loss_usd": "max_daily_loss_usd",
+                    "stop_loss_pct": "stop_loss_pct",
+                    "take_profit_pct": "take_profit_pct",
+                    "max_position_pct": "max_position_pct",
+                    "max_order_notional_usd": "max_order_notional",
+                    "max_total_exposure_usd": "max_total_exposure",
+                    "max_daily_order_count": "max_daily_orders",
+                    "max_concurrent_positions": "max_concurrent",
+                }
+                for key, value in applied.items():
+                    setattr(self.trader, runtime_fields[key], value)
+            changes = ", ".join(f"{key}={value}" for key, value in applied.items())
+            return f"风控参数已校验、原子保存并同步至运行实例: {changes}"
         except Exception as e:
-            return f"风控参数更新成功但保存配置失败: {e}"
+            return f"拒绝修改风控，配置未改变: {e}"
 
     # ─── 新增：交易信息查询 ───
     def tool_get_realized_pnl(self, args: dict) -> str:
@@ -316,40 +343,20 @@ class ToolExecutor:
 
     # ─── 新增：新闻资讯查询 ───
     def tool_search_market_news(self, args: dict) -> str:
-        symbol = args.get("symbol", "").upper()
-        if not symbol:
-            return "缺少品种代码"
         try:
-            import yfinance as yf
-            ticker = yf.Ticker(symbol)
-            news = ticker.news
+            symbol = self._normalize_symbol(args.get("symbol"))
+            if not self.signals:
+                return "信号引擎未初始化"
+            news = self.signals.market_news([symbol], 5)
             if not news:
                 return f"未找到 {symbol} 的近期新闻"
-            
             lines = [f"【{symbol} 最新资讯】"]
-            for i, n in enumerate(news[:5]):
-                content = n.get("content", n) # 兼容不同版本的 yfinance
-                title = content.get("title", "")
-                
-                provider = content.get("provider", {})
-                if isinstance(provider, dict):
-                    publisher = provider.get("displayName", content.get("publisher", "未知来源"))
-                else:
-                    publisher = content.get("publisher", "未知来源")
-                    
-                pub_date = content.get("pubDate", "")
-                if not pub_date:
-                    ts = content.get("providerPublishTime", 0)
-                    if ts:
-                        from datetime import datetime
-                        pub_date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-                    else:
-                        pub_date = "未知时间"
-                
-                lines.append(f"{i+1}. {title} ({publisher}, {pub_date})")
+            for index, article in enumerate(news[:5], start=1):
+                pub_date = article.created_at.strftime("%Y-%m-%d %H:%M UTC")
+                lines.append(
+                    f"{index}. {article.headline} ({article.source}, {pub_date})"
+                )
             return "\n".join(lines)
-        except ImportError:
-            return "未安装 yfinance，无法获取新闻"
         except Exception as e:
             return f"新闻检索失败: {e}"
 
@@ -422,11 +429,15 @@ TOOL_DEFINITIONS = [
         "name": "set_risk_params",
         "description": "动态修改系统的风控参数",
         "parameters": {
-            "max_daily_loss_pct": {"type": "number", "description": "最大日内亏损比例，如 0.03"},
-            "stop_loss_pct": {"type": "number", "description": "单笔止损比例，如 0.005"},
-            "take_profit_pct": {"type": "number", "description": "单笔止盈比例，如 0.010"},
-            "max_position_pct": {"type": "number", "description": "单笔最大仓位比例，如 0.01"},
-            "max_concurrent_positions": {"type": "integer", "description": "最大同时持仓数，如 3"}
+            "max_daily_loss_pct": {"type": "number", "minimum": 0.0001, "maximum": 0.10, "description": "最大日内亏损比例，如 0.03"},
+            "max_daily_loss_usd": {"type": "number", "minimum": 0, "maximum": 1000000, "description": "最大日内亏损金额；0 表示不启用金额限制"},
+            "stop_loss_pct": {"type": "number", "minimum": 0.0001, "maximum": 0.20, "description": "无 ATR 时的单笔止损比例，如 0.005"},
+            "take_profit_pct": {"type": "number", "minimum": 0.0001, "maximum": 0.50, "description": "无 ATR 时的单笔止盈比例，且必须大于止损比例"},
+            "max_position_pct": {"type": "number", "minimum": 0.0001, "maximum": 0.25, "description": "单笔最大仓位比例，如 0.01"},
+            "max_order_notional_usd": {"type": "number", "minimum": 0, "maximum": 10000000, "description": "单笔最大名义金额；0 表示不启用固定金额限制"},
+            "max_total_exposure_usd": {"type": "number", "minimum": 0, "maximum": 100000000, "description": "总持仓最大名义金额；0 表示不启用固定金额限制"},
+            "max_daily_order_count": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "每日最大开仓次数；0 表示不启用次数限制"},
+            "max_concurrent_positions": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最大同时持仓数，如 3"}
         },
     },
     {"name": "get_realized_pnl", "description": "查询今日已实现的落袋盈亏及初始资金", "parameters": {}},

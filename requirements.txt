@@ -13,6 +13,7 @@ apscheduler>=3.10.0
 # 配置
 python-dotenv>=1.0.0
 PyYAML>=6.0
+ruamel.yaml>=0.18.0
 
 # Telegram Bot（可选）
 python-telegram-bot>=20.0
