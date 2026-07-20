@@ -1,14 +1,14 @@
 """Opt-in IB paper-account integration checks.
 
 Run read-only connectivity:
-    IBKR_INTEGRATION=1 python -m unittest tests.test_ibkr_integration
+    IBKR_INTEGRATION=1 python -m unittest discover -s tests -p test_ibkr_integration.py -v
 
 Run the order submit/cancel smoke test only against a paper account:
-    IBKR_INTEGRATION=1 IBKR_PAPER_ORDER_TEST=1 python -m unittest tests.test_ibkr_integration
+    IBKR_INTEGRATION=1 IBKR_PAPER_ORDER_TEST=1 \
+      python -m unittest discover -s tests -p test_ibkr_integration.py -v
 """
 
 import asyncio
-import math
 import os
 import time
 import unittest
@@ -53,14 +53,12 @@ class IBPaperIntegrationTests(unittest.TestCase):
         contract = Stock("AAPL", "SMART", "USD")
         self.ib.qualifyContracts(contract)
 
-        self.ib.reqMarketDataType(3)
-        ticker = self.ib.reqMktData(contract, "", False, False)
-        self.ib.sleep(3)
-        market = ticker.marketPrice()
-        if not market or math.isnan(market) or market <= 10:
-            market = ticker.close
-        self.assertTrue(market and not math.isnan(market) and market > 10)
-        limit_price = round(max(1.0, market * 0.25), 2)
+        # The smoke test verifies broker order state, not market-data rights.
+        # Keep the buy price capped at USD 5 so it remains safely far from AAPL
+        # even when this paper account has no real-time or delayed quote feed.
+        limit_price = float(os.getenv("IBKR_TEST_LIMIT_PRICE", "1.00"))
+        self.assertGreater(limit_price, 0)
+        self.assertLessEqual(limit_price, 5.0, "paper smoke-test limit must stay safely low")
 
         order = LimitOrder("BUY", 1, limit_price, account=account, tif="DAY")
         order.overridePercentageConstraints = True
