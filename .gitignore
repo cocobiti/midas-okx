@@ -8,6 +8,8 @@ logs/
 data/
 outputs/
 *.log
+*.bak
+*.before-*
 config/strategy_20*.yaml
 /test_*.py
 /backtest*.py

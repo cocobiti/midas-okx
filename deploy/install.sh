@@ -38,7 +38,12 @@ sudo -u "${APP_USER}" "${TARGET_DIR}/venv/bin/python" -m pip install -r "${TARGE
 sudo -u "${APP_USER}" env PYTHONPATH="${TARGET_DIR}" \
   "${TARGET_DIR}/venv/bin/python" -m unittest discover -s "${TARGET_DIR}/tests" -v
 
-for unit in midas.service midas-healthcheck.service midas-healthcheck.timer; do
+for unit in \
+  midas.service \
+  midas-healthcheck.service \
+  midas-healthcheck.timer \
+  midas-auto-sync.service \
+  midas-auto-sync.timer; do
   install -m 644 "${TARGET_DIR}/deploy/${unit}" "/etc/systemd/system/${unit}"
 done
 
@@ -56,7 +61,6 @@ if [[ -f "/home/${APP_USER}/ibc/config.ini" ]]; then
 fi
 
 systemctl daemon-reload
-systemctl enable --now midas.service midas-healthcheck.timer
+systemctl enable --now midas.service midas-healthcheck.timer midas-auto-sync.timer
 systemctl restart midas.service
-echo "Midas installed. Check: systemctl status midas ibgateway midas-healthcheck.timer"
-
+echo "Midas installed. Check: systemctl status midas ibgateway midas-healthcheck.timer midas-auto-sync.timer"
