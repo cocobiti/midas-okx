@@ -38,6 +38,10 @@ class FakeSignals:
     def __init__(self):
         self.watched = ["AAPL"]
         self.quote = SimpleNamespace(bid=100.0, ask=100.1)
+        self.WEIGHTS = {
+            "trend": 0.25, "mean_rev": 0.20, "liquidity": 0.15,
+            "mtf": 0.20, "news": 0.20,
+        }
 
     def evaluate(self, symbol):
         return {"symbol": symbol, "score": 0.5}
@@ -89,7 +93,10 @@ class FakeTrader:
 
 class AgentToolTests(unittest.TestCase):
     def test_router_enables_conversation_memory(self):
-        self.assertIsNotNone(AgentRouter().memory)
+        router = AgentRouter()
+        self.assertIsNotNone(router.memory)
+        self.assertIn("apply_strategy_weights", router.MUTATING_TOOLS)
+        self.assertIn("rollback_strategy_weights", router.MUTATING_TOOLS)
 
     def test_balance_uses_cached_account_values(self):
         executor = ToolExecutor()
@@ -171,7 +178,13 @@ class AgentToolTests(unittest.TestCase):
             "risk:\n"
             "  max_position_pct: 0.01\n"
             "  stop_loss_pct: 0.005\n"
-            "  take_profit_pct: 0.01\n",
+            "  take_profit_pct: 0.01\n"
+            "weights:\n"
+            "  trend: 0.25\n"
+            "  mean_rev: 0.20\n"
+            "  liquidity: 0.15\n"
+            "  mtf: 0.20\n"
+            "  news: 0.20\n",
             encoding="utf-8",
         )
         executor = ToolExecutor()
@@ -182,6 +195,10 @@ class AgentToolTests(unittest.TestCase):
                 "max_position_pct": 0.01,
                 "stop_loss_pct": 0.005,
                 "take_profit_pct": 0.01,
+            },
+            "weights": {
+                "trend": 0.25, "mean_rev": 0.20, "liquidity": 0.15,
+                "mtf": 0.20, "news": 0.20,
             },
         }
         executor.signals = FakeSignals()
@@ -240,6 +257,46 @@ class AgentToolTests(unittest.TestCase):
         result = executor.tool_search_market_news({"symbol": "AAPL"})
         self.assertIn("Example news", result)
         self.assertIn("benzinga", result)
+
+    def test_weight_candidate_requires_confirmation_and_persists(self):
+        temporary, path, executor = self._configured_executor()
+        self.addCleanup(temporary.cleanup)
+
+        class FakeExperience:
+            proposal = {
+                "proposal_id": "WTEST",
+                "status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "suggested_weights": {
+                    "trend": 0.30, "mean_rev": 0.18, "liquidity": 0.14,
+                    "mtf": 0.20, "news": 0.18,
+                },
+                "current_weights": {
+                    "trend": 0.25, "mean_rev": 0.20, "liquidity": 0.15,
+                    "mtf": 0.20, "news": 0.20,
+                },
+            }
+
+            def get_latest_weight_proposal(self, status=None):
+                return self.proposal if self.proposal["status"] == status else None
+
+            def decide_weight_proposal(self, proposal_id, status):
+                if proposal_id != self.proposal["proposal_id"]:
+                    raise ValueError("wrong proposal")
+                self.proposal["status"] = status
+                return self.proposal
+
+        executor.experience = FakeExperience()
+        refused = executor.tool_apply_strategy_weights({
+            "proposal_id": "WTEST", "confirmation": "yes",
+        })
+        self.assertIn("未应用", refused)
+        applied = executor.tool_apply_strategy_weights({
+            "proposal_id": "WTEST", "confirmation": "确认应用",
+        })
+        self.assertIn("已人工批准", applied)
+        self.assertEqual(executor.signals.WEIGHTS["trend"], 0.30)
+        self.assertIn("trend: 0.3", path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

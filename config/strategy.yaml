@@ -49,6 +49,16 @@ weights:
   mtf: 0.20          # 多时间框架 (日线/1H/15Min/5Min)
   news: 0.20         # 新闻情感 (LLM盘前分析)
 
+# ─── 受控自适应 ───
+adaptation:
+  enabled: true
+  regime_weight_tilt: 0.15       # 市场状态对权重的临时倾斜，代码硬上限 0.25
+  experience_blend: 0.08         # 相似历史场景的实时评分占比，代码硬上限 0.15
+  learning_lookback_days: 90
+  min_attributed_trades: 30      # 至少 30 笔有完整归因的平仓交易才生成候选
+  max_weight_step: 0.05          # 单次候选任一权重最多变化 0.05
+  require_human_approval: true   # 周度任务只生成候选，必须 Telegram 人工批准
+
 # ─── 信号阈值 ───
 signal_thresholds:
   strong_buy: 0.66   # 总分 >= 0.66 自动做多

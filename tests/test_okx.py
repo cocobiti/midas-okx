@@ -165,6 +165,25 @@ class OKXTests(unittest.TestCase):
         algo = order["attachAlgoOrds"][0]
         self.assertGreater(float(algo["slTriggerPx"]), float(algo["tpTriggerPx"]))
 
+    def test_entry_keeps_signal_context_for_post_trade_attribution(self):
+        trader = self._trader()
+        context = {
+            "score": 0.72,
+            "regime": "trend_up",
+            "layers": {
+                "trend": 0.8, "mean_rev": 0.55, "liquidity": 0.5,
+                "mtf": 0.7, "news": 0.4,
+            },
+        }
+        result = trader.execute_signal(
+            "AAPL", "long", "attribution test", signal_context=context
+        )
+        self.assertTrue(result.startswith("已提交并成交"))
+        position = trader.open_trades["AAPL"]
+        self.assertEqual(position.market_regime, "trend_up")
+        self.assertEqual(position.signal_score, 0.72)
+        self.assertEqual(position.signal_layers["trend"], 0.8)
+
     def test_live_environment_never_enables_in_current_release(self):
         client = FakeOKX()
         client.simulated = False

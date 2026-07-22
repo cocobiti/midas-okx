@@ -106,6 +106,32 @@ class SignalTests(unittest.TestCase):
         self.assertIs(type(result["strong_sell"]), bool)
         self.assertAlmostEqual(result["short_score"], 1.0 - result["score"], places=4)
         self.assertTrue(all(type(value) is float for value in result["layers"].values()))
+        self.assertIn(result["regime"], {"trend_up", "trend_down", "range", "high_volatility"})
+        self.assertAlmostEqual(sum(result["effective_weights"].values()), 1.0, places=3)
+
+    def test_regime_weights_are_bounded_and_normalized(self):
+        base = self.engine.WEIGHTS
+        ranging = self.engine._regime_weights("range")
+        trending = self.engine._regime_weights("trend_up")
+        self.assertGreater(ranging["mean_rev"], base["mean_rev"])
+        self.assertGreater(trending["trend"], base["trend"])
+        self.assertAlmostEqual(sum(ranging.values()), 1.0)
+        self.assertLessEqual(
+            max(abs(ranging[key] - base[key]) for key in base),
+            0.05,
+        )
+
+    def test_experience_score_requires_history_and_is_clamped(self):
+        class FakeExperience:
+            @staticmethod
+            def similar_scene_signal(symbol, query):
+                return 0.99
+
+        self.engine.experience = FakeExperience()
+        score = self.engine._experience_score(
+            "AAPL", "range", {key: 0.5 for key in self.engine.WEIGHTS}
+        )
+        self.assertEqual(score, 0.70)
 
 
 if __name__ == "__main__":

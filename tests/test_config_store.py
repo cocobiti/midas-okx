@@ -12,6 +12,12 @@ risk:
   max_position_pct: 0.01  # 单笔上限
   stop_loss_pct: 0.005
   take_profit_pct: 0.01
+weights:
+  trend: 0.25
+  mean_rev: 0.20
+  liquidity: 0.15
+  mtf: 0.20
+  news: 0.20
 """
 
 
@@ -63,6 +69,24 @@ class ConfigStoreTests(unittest.TestCase):
         )
         with self.assertRaises(ConfigError):
             load_config(self.path)
+
+    def test_weight_update_is_complete_normalized_and_persistent(self):
+        updated, applied = self.store.update_weights({
+            "trend": 0.30,
+            "mean_rev": 0.18,
+            "liquidity": 0.14,
+            "mtf": 0.20,
+            "news": 0.18,
+        })
+        self.assertAlmostEqual(sum(applied.values()), 1.0)
+        self.assertEqual(updated["weights"]["trend"], 0.30)
+        self.assertIn("# 顶部注释", self.path.read_text(encoding="utf-8"))
+
+    def test_weight_update_rejects_partial_or_large_values(self):
+        before = self.path.read_text(encoding="utf-8")
+        with self.assertRaises(ConfigError):
+            self.store.update_weights({"trend": 1.0})
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
 
 
 if __name__ == "__main__":

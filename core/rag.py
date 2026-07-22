@@ -8,6 +8,7 @@ RAG 经验库 v2
 """
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -62,7 +63,10 @@ class ExperienceDB:
                     pnl_pct REAL,
                     reason TEXT,
                     review TEXT,
-                    scene_vector TEXT
+                    scene_vector TEXT,
+                    signal_layers TEXT,
+                    regime TEXT,
+                    signal_score REAL
                 )
             """)
             columns = {
@@ -72,12 +76,44 @@ class ExperienceDB:
                 conn.execute("ALTER TABLE trades ADD COLUMN gross_pnl REAL")
             if "commission" not in columns:
                 conn.execute("ALTER TABLE trades ADD COLUMN commission REAL DEFAULT 0")
+            if "signal_layers" not in columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN signal_layers TEXT")
+            if "regime" not in columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN regime TEXT")
+            if "signal_score" not in columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN signal_score REAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS strategy_weights (
                     date TEXT PRIMARY KEY,
-                    weights TEXT
+                    weights TEXT,
+                    current_weights TEXT,
+                    metrics TEXT,
+                    sample_size INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'pending',
+                    created_at TEXT,
+                    decided_at TEXT
                 )
             """)
+            proposal_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(strategy_weights)").fetchall()
+            }
+            proposal_migrations = {
+                "current_weights": "TEXT",
+                "metrics": "TEXT",
+                "sample_size": "INTEGER DEFAULT 0",
+                "status": "TEXT DEFAULT 'pending'",
+                "created_at": "TEXT",
+                "decided_at": "TEXT",
+            }
+            for column, declaration in proposal_migrations.items():
+                if column not in proposal_columns:
+                    conn.execute(
+                        f"ALTER TABLE strategy_weights ADD COLUMN {column} {declaration}"
+                    )
+            conn.execute(
+                """UPDATE strategy_weights SET status='legacy'
+                   WHERE current_weights IS NULL AND COALESCE(status, 'pending')='pending'"""
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS daily_pnl (
                     date TEXT PRIMARY KEY,
@@ -156,8 +192,9 @@ class ExperienceDB:
             cursor = conn.execute(
                 """INSERT INTO trades
                 (symbol, direction, entry_time, entry_price, exit_time, exit_price,
-                 gross_pnl, commission, pnl, pnl_pct, reason, scene_vector)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 gross_pnl, commission, pnl, pnl_pct, reason, scene_vector,
+                 signal_layers, regime, signal_score)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     trade.get("symbol"),
                     trade.get("direction"),
@@ -171,6 +208,9 @@ class ExperienceDB:
                     trade.get("pnl_pct"),
                     trade.get("reason", ""),
                     trade.get("scene_vector"),
+                    json.dumps(trade.get("signal_layers", {}), ensure_ascii=False, sort_keys=True),
+                    str(trade.get("regime", "unknown"))[:40],
+                    float(trade.get("signal_score", 0.5) or 0.5),
                 ),
             )
             trade_id = int(cursor.lastrowid)
@@ -316,7 +356,10 @@ class ExperienceDB:
                     if record.get("pnl") is None or not record.get("exit_time"):
                         continue
                     distance = results.get("distances", [[0]] * top_k)[0][i]
-                    record["similarity"] = round(1 - distance, 4) if distance else 0
+                    record["similarity"] = (
+                        round(max(0.0, 1.0 - float(distance)), 4)
+                        if distance is not None else 0.5
+                    )
                     records.append(record)
                 except json.JSONDecodeError:
                     continue
@@ -326,26 +369,27 @@ class ExperienceDB:
 
     def similar_scene_signal(self, symbol: str, query_text: str) -> float:
         """
-        基于相似场景生成辅助信号 (0-1)
-        相似场景胜率高 → 偏多（>0.5）；败率高 → 偏空（<0.5）
+        基于相似场景生成方向性辅助信号 (0-1)。
+        多头盈利/空头亏损偏多；空头盈利/多头亏损偏空。
         """
         similar = self.retrieve_similar(symbol, query_text, top_k=5)
-        if not similar:
+        if len(similar) < 3:
             return 0.5
 
-        wins = sum(1 for r in similar if r.get("pnl", 0) > 0)
-        total = len(similar)
-
-        if total == 0:
+        weighted_vote = 0.0
+        total_weight = 0.0
+        for record in similar:
+            pnl = float(record.get("pnl", 0) or 0)
+            direction = str(record.get("direction", "long")).lower()
+            direction_vote = 1.0 if direction == "long" else -1.0
+            outcome_vote = 1.0 if pnl > 0 else -1.0
+            similarity = max(0.05, float(record.get("similarity", 0.5) or 0.5))
+            weighted_vote += direction_vote * outcome_vote * similarity
+            total_weight += similarity
+        if total_weight <= 0:
             return 0.5
-
-        # 胜率高 → 信号偏多
-        win_rate = wins / total
-        if win_rate >= 0.6:
-            return 0.7
-        elif win_rate <= 0.4:
-            return 0.3
-        return 0.5
+        directional_edge = max(-1.0, min(1.0, weighted_vote / total_weight))
+        return round(0.5 + 0.20 * directional_edge, 4)
 
     # ─── 统计查询 ───
     def get_pnl_summary(self, days: int = 1) -> dict:
@@ -373,45 +417,198 @@ class ExperienceDB:
             "avg_loss": round(sum(t.get("pnl", 0) for t in losses) / len(losses), 2) if losses else 0,
         }
 
-    def get_strategy_weights_stats(self) -> dict:
-        """获取各层策略的统计表现，返回权重调整建议"""
+    def get_strategy_weights_stats(
+        self,
+        current_weights: Optional[dict] = None,
+        days: int = 90,
+        min_trades: int = 30,
+        max_step: float = 0.05,
+    ) -> dict:
+        """Build a bounded attribution proposal from completed, net-PnL trades."""
+        keys = ("trend", "mean_rev", "liquidity", "mtf", "news")
+        defaults = {
+            "trend": 0.25, "mean_rev": 0.20, "liquidity": 0.15,
+            "mtf": 0.20, "news": 0.20,
+        }
+        supplied = current_weights or defaults
+        current = {key: float(supplied.get(key, defaults[key])) for key in keys}
+        current_total = sum(current.values()) or 1.0
+        current = {key: value / current_total for key, value in current.items()}
+        since = (datetime.now(timezone.utc) - timedelta(days=max(7, int(days)))).isoformat()
         with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
-                "SELECT reason, pnl FROM trades WHERE pnl IS NOT NULL"
+                """SELECT direction, pnl, signal_layers, regime
+                   FROM trades
+                   WHERE pnl IS NOT NULL AND exit_time >= ?
+                     AND signal_layers IS NOT NULL AND signal_layers != ''""",
+                (since,),
             ).fetchall()
 
-        layer_pnl = {
-            "trend": [],
-            "mean_rev": [],
-            "liquidity": [],
-            "mtf": [],
-            "news": [],
+        evidence = {
+            key: {"weighted_quality": 0.0, "weight": 0.0, "count": 0}
+            for key in keys
         }
+        regime_counts = {}
+        valid_trades = 0
+        for direction, pnl, raw_layers, regime in rows:
+            try:
+                layers = json.loads(raw_layers) if isinstance(raw_layers, str) else raw_layers
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(layers, dict) or not all(key in layers for key in keys):
+                continue
+            try:
+                pnl_value = float(pnl)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(pnl_value) or pnl_value == 0:
+                continue
+            valid_trades += 1
+            regime_name = str(regime or "unknown")
+            regime_counts[regime_name] = regime_counts.get(regime_name, 0) + 1
+            direction_sign = 1.0 if str(direction).lower() == "long" else -1.0
+            outcome_sign = 1.0 if pnl_value > 0 else -1.0
+            for key in keys:
+                try:
+                    layer_score = float(layers[key])
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(layer_score):
+                    continue
+                directional_prediction = direction_sign * (layer_score - 0.5) * 2.0
+                directional_prediction = max(-1.0, min(1.0, directional_prediction))
+                quality = 0.5 + 0.5 * directional_prediction * outcome_sign
+                confidence = 0.25 + abs(directional_prediction)
+                evidence[key]["weighted_quality"] += quality * confidence
+                evidence[key]["weight"] += confidence
+                evidence[key]["count"] += 1
 
-        for reason, pnl in rows:
-            for layer in layer_pnl:
-                if layer in (reason or "").lower():
-                    layer_pnl[layer].append(pnl)
+        prior_strength = 10.0
+        quality = {}
+        per_layer = {}
+        for key in keys:
+            item = evidence[key]
+            shrunk = (
+                item["weighted_quality"] + 0.5 * prior_strength
+            ) / (item["weight"] + prior_strength)
+            quality[key] = shrunk
+            per_layer[key] = {
+                "count": item["count"],
+                "predictive_quality": round(shrunk, 4),
+            }
 
-        stats = {}
-        for layer, pnls in layer_pnl.items():
-            if pnls:
-                wins = sum(1 for p in pnls if p > 0)
-                stats[layer] = {
-                    "count": len(pnls),
-                    "win_rate": round(wins / len(pnls), 3),
-                    "total_pnl": round(sum(pnls), 2),
-                }
-            else:
-                stats[layer] = {"count": 0, "win_rate": 0, "total_pnl": 0}
-
-        # 建议权重：按 win_rate 归一化
-        wrs = {k: v["win_rate"] + 0.01 for k, v in stats.items()}
-        total = sum(wrs.values()) or 1
-        suggested = {k: round(v / total, 2) for k, v in wrs.items()}
-
+        raw_target = {
+            key: current[key] * math.exp(3.0 * (quality[key] - 0.5))
+            for key in keys
+        }
+        target_total = sum(raw_target.values()) or 1.0
+        target = {key: raw_target[key] / target_total for key in keys}
+        deltas = {key: target[key] - current[key] for key in keys}
+        largest_delta = max((abs(value) for value in deltas.values()), default=0.0)
+        scale = min(1.0, max(0.0, float(max_step)) / largest_delta) if largest_delta else 1.0
+        suggested = {key: current[key] + deltas[key] * scale for key in keys}
+        suggested = {key: round(value, 4) for key, value in suggested.items()}
+        suggested[keys[-1]] = round(
+            1.0 - sum(suggested[key] for key in keys[:-1]), 4
+        )
+        eligible = valid_trades >= max(1, int(min_trades))
         return {
-            "per_layer_stats": stats,
+            "eligible": eligible,
+            "reason": (
+                "候选权重已生成，等待人工批准"
+                if eligible else f"有效归因成交 {valid_trades} 笔，至少需要 {min_trades} 笔"
+            ),
+            "sample_size": valid_trades,
+            "lookback_days": int(days),
+            "max_step": float(max_step),
+            "per_layer_stats": per_layer,
+            "regime_counts": regime_counts,
             "suggested_weights": suggested,
-            "current_weights": {"trend": 0.25, "mean_rev": 0.20, "liquidity": 0.15, "mtf": 0.20, "news": 0.20},
+            "current_weights": {key: round(value, 4) for key, value in current.items()},
         }
+
+    @staticmethod
+    def _proposal_from_row(row) -> Optional[dict]:
+        if not row:
+            return None
+        return {
+            "proposal_id": row[0],
+            "suggested_weights": json.loads(row[1] or "{}"),
+            "current_weights": json.loads(row[2] or "{}"),
+            "metrics": json.loads(row[3] or "{}"),
+            "sample_size": int(row[4] or 0),
+            "status": row[5] or "pending",
+            "created_at": row[6] or row[0],
+            "decided_at": row[7],
+        }
+
+    def get_latest_weight_proposal(self, status: Optional[str] = None) -> Optional[dict]:
+        query = (
+            "SELECT date, weights, current_weights, metrics, sample_size, status, "
+            "created_at, decided_at FROM strategy_weights"
+        )
+        params = ()
+        if status:
+            query += " WHERE status=?"
+            params = (status,)
+        query += " ORDER BY COALESCE(created_at, date) DESC LIMIT 1"
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(query, params).fetchone()
+        return self._proposal_from_row(row)
+
+    def create_weight_proposal(
+        self,
+        current_weights: dict,
+        days: int = 90,
+        min_trades: int = 30,
+        max_step: float = 0.05,
+    ) -> dict:
+        existing = self.get_latest_weight_proposal("pending")
+        if existing:
+            return {"created": False, "reason": "已有待确认候选", "proposal": existing}
+        stats = self.get_strategy_weights_stats(
+            current_weights=current_weights,
+            days=days,
+            min_trades=min_trades,
+            max_step=max_step,
+        )
+        if not stats["eligible"]:
+            return {"created": False, "reason": stats["reason"], "stats": stats}
+        created_at = datetime.now(timezone.utc).isoformat()
+        proposal_id = datetime.now(timezone.utc).strftime("W%Y%m%dT%H%M%S%fZ")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """INSERT INTO strategy_weights
+                   (date, weights, current_weights, metrics, sample_size, status,
+                    created_at, decided_at)
+                   VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)""",
+                (
+                    proposal_id,
+                    json.dumps(stats["suggested_weights"], sort_keys=True),
+                    json.dumps(stats["current_weights"], sort_keys=True),
+                    json.dumps(stats, ensure_ascii=False, sort_keys=True),
+                    stats["sample_size"],
+                    created_at,
+                ),
+            )
+            conn.commit()
+        proposal = self.get_latest_weight_proposal("pending")
+        return {"created": True, "reason": stats["reason"], "proposal": proposal}
+
+    def decide_weight_proposal(self, proposal_id: str, status: str) -> dict:
+        if status not in {"applied", "rejected", "rolled_back"}:
+            raise ValueError("无效的候选状态")
+        expected = "applied" if status == "rolled_back" else "pending"
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            cursor = conn.execute(
+                """UPDATE strategy_weights SET status=?, decided_at=?
+                   WHERE date=? AND status=?""",
+                (status, datetime.now(timezone.utc).isoformat(), proposal_id, expected),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("候选不存在或状态已改变")
+            conn.commit()
+        latest = self.get_latest_weight_proposal(status)
+        if not latest or latest["proposal_id"] != proposal_id:
+            raise ValueError("候选状态更新校验失败")
+        return latest
