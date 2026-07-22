@@ -35,6 +35,34 @@ RISK_RULES = {
     "max_concurrent_positions": (1, 20, True),
 }
 
+WEIGHT_KEYS = ("trend", "mean_rev", "liquidity", "mtf", "news")
+
+
+def validate_weights(weights: Mapping[str, object]) -> dict:
+    """Validate a complete normalized signal-weight set."""
+    if set(weights) != set(WEIGHT_KEYS):
+        raise ConfigError(f"weights 必须完整包含: {', '.join(WEIGHT_KEYS)}")
+    normalized = {}
+    for key in WEIGHT_KEYS:
+        raw_value = weights[key]
+        if isinstance(raw_value, bool):
+            raise ConfigError(f"weights.{key} 不能是布尔值")
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ConfigError(f"weights.{key} 必须是数字") from exc
+        if not math.isfinite(value) or value < 0.05 or value > 0.50:
+            raise ConfigError(f"weights.{key} 必须在 0.05 到 0.50 之间")
+        normalized[key] = value
+    total = sum(normalized.values())
+    if not math.isclose(total, 1.0, abs_tol=0.002):
+        raise ConfigError(f"weights 合计必须为 1，当前为 {total:.4f}")
+    normalized = {key: round(value / total, 4) for key, value in normalized.items()}
+    normalized[WEIGHT_KEYS[-1]] = round(
+        1.0 - sum(normalized[key] for key in WEIGHT_KEYS[:-1]), 4
+    )
+    return normalized
+
 
 def load_config(path: str | os.PathLike[str]) -> dict:
     """Load a mapping or fail closed; malformed trading config must never fall back."""
@@ -170,5 +198,15 @@ class ConfigStore:
             risk = data.setdefault("risk", {})
             applied = validate_risk_updates(updates, risk)
             risk.update(applied)
+
+        return self.update(mutate), applied
+
+    def update_weights(self, weights: Mapping[str, object]) -> tuple[dict, dict]:
+        applied = validate_weights(weights)
+
+        def mutate(data):
+            current = data.setdefault("weights", {})
+            current.clear()
+            current.update(applied)
 
         return self.update(mutate), applied

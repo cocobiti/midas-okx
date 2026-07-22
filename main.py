@@ -466,6 +466,7 @@ async def init_okx_core():
 
     state.experience = ExperienceDB("data/experience.db")
     state.trader.experience = state.experience
+    state.signals.experience = state.experience
     if state.router is None:
         state.router = AgentRouter()
         state.router.scheduler = state.scheduler
@@ -716,6 +717,7 @@ async def init_core():
         )
     state.experience = ExperienceDB("data/experience.db")
     state.trader.experience = state.experience  # 注入经验库引用，供 _record_exit 使用
+    state.signals.experience = state.experience  # 相似历史场景仅以限幅辅助分数参与决策
 
     # Agent 路由（若已提前初始化则只补 experience），必须在预热前，否则预热期间收消息会报 NoneType 错
     if state.router is None:
@@ -955,14 +957,16 @@ async def job_intraday_scan():
             # 强信号 → 通知 + 自动开仓
             direction = "long"
             action_result = state.trader.execute_signal(
-                sym, "long", f"信号分数 {score:.2f} layers={result.get('layers', {})}"
+                sym, "long", f"信号分数 {score:.2f} layers={result.get('layers', {})}",
+                signal_context=result,
             )
             executed = action_result.startswith("已提交")
             logger.info(f"强买入信号: {action_result}")
         elif result.get("strong_sell", False):
             direction = "short"
             action_result = state.trader.execute_signal(
-                sym, "short", f"空头信号分数 {score:.2f} layers={result.get('layers', {})}"
+                sym, "short", f"空头信号分数 {score:.2f} layers={result.get('layers', {})}",
+                signal_context=result,
             )
             executed = action_result.startswith("已提交")
             logger.info("强做空信号: %s", action_result)
@@ -1120,29 +1124,36 @@ async def job_morning_card():
 
 
 async def job_weekly_weights():
-    """周度权重调整 (周六 12:00)"""
+    """Generate a bounded weekly candidate; never mutate trading weights unattended."""
     if not state.prepared:
         return
-
-    # 最小样本量检查
-    summary = state.experience.get_pnl_summary(days=7)
-    total_trades = summary.get("total_trades", 0)
-    if total_trades < 20:
-        logger.info(f"周度权重调整跳过: 近7天仅 {total_trades} 笔交易，最低需要 20 笔")
+    adaptation = CONFIG.get("adaptation", {})
+    proposal_result = state.experience.create_weight_proposal(
+        current_weights=state.signals.WEIGHTS,
+        days=int(adaptation.get("learning_lookback_days", 90)),
+        min_trades=int(adaptation.get("min_attributed_trades", 30)),
+        max_step=float(adaptation.get("max_weight_step", 0.05)),
+    )
+    if not proposal_result.get("created"):
+        logger.info("周度权重候选未生成: %s", proposal_result.get("reason"))
         return
-
-    stats = state.experience.get_strategy_weights_stats()
-    suggested = stats.get("suggested_weights", {})
-    logger.info(f"周度权重建议: {suggested}")
-
-    current_w = state.signals.WEIGHTS
-    # 平滑过渡：新权重 = 0.7 * 当前 + 0.3 * 建议
-    new_weights = {}
-    for k in current_w:
-        new_weights[k] = round(0.7 * current_w[k] + 0.3 * suggested.get(k, current_w[k]), 4)
-
-    state.signals.WEIGHTS = new_weights
-    logger.info(f"权重已更新: {new_weights}")
+    proposal = proposal_result["proposal"]
+    current_text = ", ".join(
+        f"{key}={value:.3f}" for key, value in proposal["current_weights"].items()
+    )
+    suggested_text = ", ".join(
+        f"{key}={value:.3f}" for key, value in proposal["suggested_weights"].items()
+    )
+    tg_notify(
+        "🧠 [OKX 策略进化候选]\n"
+        "━━━━━━━━━━━━━━\n"
+        f"候选ID：{proposal['proposal_id']}\n"
+        f"有效样本：{proposal['sample_size']} 笔净盈亏成交\n"
+        f"当前权重：{current_text}\n"
+        f"候选权重：{suggested_text}\n"
+        "状态：等待人工确认，不会自动应用\n"
+        "可询问 Agent 查看详情、批准或拒绝该候选。"
+    )
 
 
 def tg_html(text: str) -> str:

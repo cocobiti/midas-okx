@@ -57,7 +57,8 @@ class AgentRouter:
     MUTATING_TOOLS = {
         "start_trading", "stop_trading", "trade", "exit_trade",
         "pause_job", "resume_job", "remove_job", "add_symbol",
-        "remove_symbol", "set_risk_params",
+        "remove_symbol", "set_risk_params", "apply_strategy_weights",
+        "reject_strategy_weights", "rollback_strategy_weights",
     }
 
     def process(self, user_message: str) -> str:

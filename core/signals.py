@@ -153,6 +153,16 @@ class SignalEngine:
         self._last_eval: Dict[str, float] = {}
         self._order_updates: List[Tuple[str, str, float]] = []
         self._use_yfinance = self.market_data is None
+        self.experience = None
+        adaptation = config.get("adaptation", {})
+        self.adaptation_enabled = bool(adaptation.get("enabled", True))
+        self.regime_weight_tilt = max(
+            0.0, min(0.25, float(adaptation.get("regime_weight_tilt", 0.15)))
+        )
+        self.experience_blend = max(
+            0.0, min(0.15, float(adaptation.get("experience_blend", 0.08)))
+        )
+        self._experience_cache: Dict[str, Tuple[float, float]] = {}
 
     @staticmethod
     def et_now() -> datetime:
@@ -381,26 +391,90 @@ class SignalEngine:
         l3 = self._liquidity_score(bars)
         l4 = self._mtf_score(symbol)
         l5 = self._news_bias.get(symbol, 0.5)
-
-        score = (l1 * self.WEIGHTS["trend"] + l2 * self.WEIGHTS["mean_rev"]
-                 + l3 * self.WEIGHTS["liquidity"] + l4 * self.WEIGHTS["mtf"]
-                 + l5 * self.WEIGHTS["news"])
-
-        score_value = float(score)
-        short_score = 1.0 - score_value
+        layers = {
+            "trend": float(l1), "mean_rev": float(l2),
+            "liquidity": float(l3), "mtf": float(l4), "news": float(l5),
+        }
+        regime = self._classify_regime(bars)
+        effective_weights = self._regime_weights(regime)
+        base_score = sum(layers[key] * effective_weights[key] for key in layers)
+        experience_score = self._experience_score(symbol, regime, layers)
+        blend = self.experience_blend if experience_score != 0.5 else 0.0
+        score_value = float((1.0 - blend) * base_score + blend * experience_score)
         return {
             "symbol": symbol, "score": round(score_value, 4),
-            "short_score": round(short_score, 4),
+            "base_score": round(float(base_score), 4),
+            "short_score": round(1.0 - score_value, 4),
             "buy_signal": bool(score_value >= float(self.LIGHT_BUY)),
             "strong_buy": bool(score_value >= float(self.STRONG_BUY)),
             "sell_signal": bool(score_value <= float(self.LIGHT_SELL)),
             "strong_sell": bool(score_value <= float(self.STRONG_SELL)),
-            "layers": {
-                "trend": round(float(l1), 3), "mean_rev": round(float(l2), 3),
-                "liquidity": round(float(l3), 3), "mtf": round(float(l4), 3),
-                "news": round(float(l5), 3),
+            "regime": regime,
+            "experience_score": round(float(experience_score), 4),
+            "effective_weights": {
+                key: round(float(value), 4) for key, value in effective_weights.items()
             },
+            "layers": {key: round(float(value), 3) for key, value in layers.items()},
         }
+
+    def _classify_regime(self, bars: list) -> str:
+        """Classify a bounded market mode from completed bars only."""
+        if len(bars) < 50:
+            return "unknown"
+        closes = np.array([float(bar.close) for bar in bars[-50:]], dtype=float)
+        if not np.all(np.isfinite(closes)) or closes[-1] <= 0:
+            return "unknown"
+        ema20 = self._ema(closes, 20)
+        ema50 = self._ema(closes, 50)
+        trend_gap = abs(ema20 - ema50) / max(closes[-1], 1e-9)
+        adx = float(self._adx(bars[-20:]))
+        highs = np.array([float(bar.high) for bar in bars[-20:]], dtype=float)
+        lows = np.array([float(bar.low) for bar in bars[-20:]], dtype=float)
+        atr_pct = float(np.mean(np.maximum(0.0, highs - lows)) / closes[-1])
+        if atr_pct >= 0.012:
+            return "high_volatility"
+        if adx >= 25 and trend_gap >= 0.002:
+            return "trend_up" if ema20 > ema50 else "trend_down"
+        return "range"
+
+    def _regime_weights(self, regime: str) -> dict:
+        weights = {key: float(value) for key, value in self.WEIGHTS.items()}
+        if not self.adaptation_enabled or self.regime_weight_tilt <= 0:
+            return weights
+        tilt = self.regime_weight_tilt
+        if regime in {"trend_up", "trend_down"}:
+            weights["trend"] *= 1.0 + tilt
+            weights["mean_rev"] *= 1.0 - tilt
+        elif regime == "range":
+            weights["mean_rev"] *= 1.0 + tilt
+            weights["trend"] *= 1.0 - tilt
+        elif regime == "high_volatility":
+            weights["liquidity"] *= 1.0 + tilt
+            weights["news"] *= 1.0 + tilt / 2.0
+            weights["trend"] *= 1.0 - tilt / 2.0
+        total = sum(weights.values()) or 1.0
+        return {key: value / total for key, value in weights.items()}
+
+    def _experience_score(self, symbol: str, regime: str, layers: dict) -> float:
+        if not self.adaptation_enabled or not self.experience or self.experience_blend <= 0:
+            return 0.5
+        cached = self._experience_cache.get(symbol)
+        now = time.time()
+        if cached and now - cached[0] < 300:
+            return cached[1]
+        query = (
+            f"{symbol} regime={regime} "
+            + " ".join(f"{key}={value:.3f}" for key, value in sorted(layers.items()))
+        )
+        try:
+            score = float(self.experience.similar_scene_signal(symbol, query))
+        except Exception:
+            score = 0.5
+        if not math.isfinite(score):
+            score = 0.5
+        score = max(0.30, min(0.70, score))
+        self._experience_cache[symbol] = (now, score)
+        return score
 
     def _trend_score(self, bars: list) -> float:
         closes = np.array([b.close for b in bars])

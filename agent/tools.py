@@ -14,7 +14,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 import numpy as np
@@ -43,6 +43,7 @@ class ToolExecutor:
 
     MAIN_LOOP_TOOLS = {
         "start_trading", "stop_trading", "trade", "exit_trade", "get_open_orders",
+        "apply_strategy_weights", "reject_strategy_weights", "rollback_strategy_weights",
     }
 
     def __init__(self):
@@ -73,6 +74,11 @@ class ToolExecutor:
         if self.signals:
             self.signals.config = self.config
             self.signals.watched = list(self.config.get("symbols", []))
+            configured_weights = self.config.get("weights", {})
+            if configured_weights:
+                self.signals.WEIGHTS = {
+                    key: float(value) for key, value in configured_weights.items()
+                }
 
     def _config_store(self) -> ConfigStore:
         return ConfigStore(self.config_path)
@@ -325,12 +331,113 @@ class ToolExecutor:
     # ─── 新增：权重自动调整 ───
 
     def tool_adjust_weights(self, args: dict) -> str:
+        if not self.experience or not self.signals:
+            return "经验库未初始化"
+        adaptation = (self.config or {}).get("adaptation", {})
+        stats = self.experience.get_strategy_weights_stats(
+            current_weights=self.signals.WEIGHTS,
+            days=int(adaptation.get("learning_lookback_days", 90)),
+            min_trades=int(adaptation.get("min_attributed_trades", 30)),
+            max_step=float(adaptation.get("max_weight_step", 0.05)),
+        )
+        stats["pending_proposal"] = self.experience.get_latest_weight_proposal("pending")
+        return _json_dumps(stats)
+
+    def tool_propose_strategy_weights(self, args: dict) -> str:
+        if not self.experience or not self.signals:
+            return "经验库或信号引擎未初始化"
+        adaptation = (self.config or {}).get("adaptation", {})
+        result = self.experience.create_weight_proposal(
+            current_weights=self.signals.WEIGHTS,
+            days=int(adaptation.get("learning_lookback_days", 90)),
+            min_trades=int(adaptation.get("min_attributed_trades", 30)),
+            max_step=float(adaptation.get("max_weight_step", 0.05)),
+        )
+        return _json_dumps(result)
+
+    def tool_apply_strategy_weights(self, args: dict) -> str:
+        if not self.experience or not self.signals or not self.config:
+            return "经验库、信号引擎或配置未初始化"
+        if args.get("confirmation") != "确认应用":
+            return "未应用：必须明确提供 confirmation=确认应用"
+        proposal_id = str(args.get("proposal_id", "")).strip()
+        proposal = self.experience.get_latest_weight_proposal("pending")
+        if not proposal or proposal["proposal_id"] != proposal_id:
+            return "未应用：候选ID不存在、不是最新待确认候选或已处理"
+        try:
+            created_at = datetime.fromisoformat(proposal["created_at"])
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - created_at).total_seconds() / 86400
+        except (TypeError, ValueError):
+            return "未应用：候选缺少有效创建时间"
+        if age_days > 7:
+            return "未应用：候选已超过 7 天，请拒绝后重新生成"
+        if any(
+            abs(float(self.signals.WEIGHTS.get(key, 0)) - float(value)) > 0.001
+            for key, value in proposal["current_weights"].items()
+        ):
+            return "未应用：当前权重已变化，旧候选失效，请重新生成"
+        previous = dict(self.signals.WEIGHTS)
+        try:
+            updated, applied = self._config_store().update_weights(
+                proposal["suggested_weights"]
+            )
+            self._replace_runtime_config(updated)
+            self.experience.decide_weight_proposal(proposal_id, "applied")
+            changes = ", ".join(f"{key}={value:.4f}" for key, value in applied.items())
+            return f"候选 {proposal_id} 已人工批准、持久化并立即生效：{changes}"
+        except Exception as exc:
+            try:
+                restored, _ = self._config_store().update_weights(previous)
+                self._replace_runtime_config(restored)
+            except Exception:
+                pass
+            return f"应用失败，已尝试恢复原权重：{exc}"
+
+    def tool_reject_strategy_weights(self, args: dict) -> str:
+        proposal_id = str(args.get("proposal_id", "")).strip()
         if not self.experience:
             return "经验库未初始化"
-        stats = self.experience.get_strategy_weights_stats()
-        if not stats:
-            return "暂无统计数据"
-        return _json_dumps(stats)
+        try:
+            self.experience.decide_weight_proposal(proposal_id, "rejected")
+            return f"候选 {proposal_id} 已拒绝，当前策略不变"
+        except Exception as exc:
+            return f"拒绝候选失败：{exc}"
+
+    def tool_rollback_strategy_weights(self, args: dict) -> str:
+        if args.get("confirmation") != "确认回滚":
+            return "未回滚：必须明确提供 confirmation=确认回滚"
+        if not self.experience or not self.signals:
+            return "经验库或信号引擎未初始化"
+        proposal = self.experience.get_latest_weight_proposal("applied")
+        if not proposal:
+            return "没有可回滚的已应用权重版本"
+        if any(
+            abs(float(self.signals.WEIGHTS.get(key, 0)) - float(value)) > 0.001
+            for key, value in proposal["suggested_weights"].items()
+        ):
+            return "拒绝回滚：当前权重与最近已应用版本不一致，请人工核对"
+        current = dict(self.signals.WEIGHTS)
+        try:
+            updated, restored_weights = self._config_store().update_weights(
+                proposal["current_weights"]
+            )
+            self._replace_runtime_config(updated)
+            self.experience.decide_weight_proposal(
+                proposal["proposal_id"], "rolled_back"
+            )
+            changes = ", ".join(
+                f"{key}={value:.4f}" for key, value in restored_weights.items()
+            )
+            return f"已回滚候选 {proposal['proposal_id']}：{changes}"
+        except Exception as exc:
+            try:
+                restored, _ = self._config_store().update_weights(current)
+                self._replace_runtime_config(restored)
+            except Exception:
+                pass
+            return f"回滚失败，已尝试保持当前权重：{exc}"
 
     # ─── 新增：股票池管理 ───
     def tool_add_symbol(self, args: dict) -> str:
@@ -537,7 +644,31 @@ TOOL_DEFINITIONS = [
         "parameters": {"job_id": {"type": "string", "description": "任务 ID"}},
         "required": ["job_id"],
     },
-    {"name": "adjust_weights", "description": "查看各策略层历史表现并获取权重调整建议", "parameters": {}},
+    {"name": "adjust_weights", "description": "查看受控自适应统计、候选权重和待确认状态；不会修改策略", "parameters": {}},
+    {"name": "propose_strategy_weights", "description": "根据已完成且有逐层归因的净盈亏成交生成限幅候选权重；只生成候选，不会应用", "parameters": {}},
+    {
+        "name": "apply_strategy_weights",
+        "description": "人工批准指定的最新待确认候选，将权重原子写入配置并立即生效",
+        "parameters": {
+            "proposal_id": {"type": "string", "description": "候选ID"},
+            "confirmation": {"type": "string", "description": "必须是：确认应用"},
+        },
+        "required": ["proposal_id", "confirmation"],
+    },
+    {
+        "name": "reject_strategy_weights",
+        "description": "拒绝指定的待确认候选，保持当前策略不变",
+        "parameters": {"proposal_id": {"type": "string", "description": "候选ID"}},
+        "required": ["proposal_id"],
+    },
+    {
+        "name": "rollback_strategy_weights",
+        "description": "把最近一次已应用的候选权重回滚为应用前版本",
+        "parameters": {
+            "confirmation": {"type": "string", "description": "必须是：确认回滚"},
+        },
+        "required": ["confirmation"],
+    },
     {
         "name": "add_symbol",
         "description": "向关注的股票池中动态添加一只股票",

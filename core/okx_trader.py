@@ -33,6 +33,9 @@ class OKXPosition:
     state: str = "ACTIVE"
     order_id: str = ""
     algo_ids: list[str] = field(default_factory=list)
+    signal_layers: dict = field(default_factory=dict)
+    market_regime: str = "unknown"
+    signal_score: float = 0.5
 
     def unrealized_pnl(self) -> float:
         sign = 1 if self.direction == "long" else -1
@@ -358,7 +361,13 @@ class OKXTrader:
             return f"OKX 已存在 {normalized} 的持仓或普通挂单，本地未登记"
         return ""
 
-    def execute_signal(self, symbol: str, direction: str, reason: str = "") -> str:
+    def execute_signal(
+        self,
+        symbol: str,
+        direction: str,
+        reason: str = "",
+        signal_context: Optional[dict] = None,
+    ) -> str:
         if self.paused:
             return "交易暂停中，忽略信号"
         symbol = str(symbol or "").strip().upper()
@@ -469,6 +478,10 @@ class OKXTrader:
             self._pause_for_safety("entry_partial_fill")
             self._notify(f"🚨 OKX {symbol} 入场发生部分成交，系统已暂停新开仓，请人工核对")
 
+        signal_context = signal_context or {}
+        signal_layers = signal_context.get("layers", {})
+        if not isinstance(signal_layers, dict):
+            signal_layers = {}
         position = OKXPosition(
             symbol=symbol,
             direction=direction,
@@ -483,6 +496,13 @@ class OKXTrader:
             reason=reason,
             order_id=order_id,
             algo_ids=[algo_id],
+            signal_layers={
+                key: float(value)
+                for key, value in signal_layers.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            },
+            market_regime=str(signal_context.get("regime", "unknown"))[:40],
+            signal_score=float(signal_context.get("score", 0.5) or 0.5),
         )
         self.open_trades[symbol] = position
         self.daily_order_count += 1
@@ -557,9 +577,13 @@ class OKXTrader:
                 "commission": round(commission, 6),
                 "pnl_pct": round(pnl / notional * 100, 4) if notional > 0 else 0,
                 "reason": position.reason,
+                "signal_layers": position.signal_layers,
+                "regime": position.market_regime,
+                "signal_score": position.signal_score,
                 "scene_vector": (
                     f"OKX {position.symbol} {position.direction} entry={position.entry_price:.4f} "
-                    f"exit={exit_price:.4f} net={pnl:+.4f}"
+                    f"exit={exit_price:.4f} net={pnl:+.4f} "
+                    f"regime={position.market_regime} layers={position.signal_layers}"
                 ),
             })
         except Exception as exc:
