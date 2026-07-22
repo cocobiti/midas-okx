@@ -45,8 +45,14 @@ class FakeOKX:
     def account_config(self):
         return {"perm": "read_only,trade", "posMode": "net_mode"}
 
-    def balance(self, currency):
-        return {"totalEq": "10000", "details": [{"ccy": "USDC", "eq": "10000", "availEq": "9000"}]}
+    def balance(self, currency=None):
+        details = [
+            {"ccy": "USDC", "eq": "10000", "availEq": "9000"},
+            {"ccy": "USDT", "eq": "1000", "availEq": "1000"},
+        ]
+        if currency:
+            details = [item for item in details if item["ccy"] == currency]
+        return {"totalEq": "11000", "details": details}
 
     def positions(self):
         return []
@@ -82,6 +88,7 @@ def config():
     return {
         "symbols": ["AAPL"],
         "okx": {
+            "enabled": True,
             "environment": "demo",
             "symbols": ["AAPL"],
             "leverage": 2,

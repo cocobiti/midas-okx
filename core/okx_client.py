@@ -167,8 +167,14 @@ class OKXClient:
         except (httpx.HTTPError, ValueError) as exc:
             raise OKXError(f"OKX request failed: {method} {path}: {exc}") from exc
         if str(payload.get("code", "")) != "0":
+            details = "; ".join(
+                f"{row.get('sCode')}: {row.get('sMsg')}"
+                for row in (payload.get("data") or [])
+                if row.get("sCode") or row.get("sMsg")
+            )
             raise OKXError(
-                f"OKX {method} {path} rejected: code={payload.get('code')} msg={payload.get('msg')}"
+                f"OKX {method} {path} rejected: code={payload.get('code')} "
+                f"msg={payload.get('msg')} details={details}"
             )
         return payload.get("data") or []
 
@@ -176,8 +182,11 @@ class OKXClient:
         rows = self.request("GET", "/api/v5/account/config")
         return rows[0] if rows else {}
 
-    def balance(self, currency: str = "USDT") -> dict:
-        rows = self.request("GET", "/api/v5/account/balance", params={"ccy": currency})
+    def balance(self, currency: Optional[str] = None) -> dict:
+        rows = self.request(
+            "GET", "/api/v5/account/balance",
+            params={"ccy": currency} if currency else None,
+        )
         return rows[0] if rows else {}
 
     def instruments(self, *, refresh: bool = False) -> Dict[str, OKXInstrument]:
@@ -287,8 +296,10 @@ class OKXClient:
         )
         return rows[0] if rows else {}
 
-    def fills(self, *, begin_ms: Optional[int] = None) -> list:
+    def fills(self, *, inst_id: Optional[str] = None, begin_ms: Optional[int] = None) -> list:
         params: Dict[str, Any] = {"instType": "SWAP"}
+        if inst_id:
+            params["instId"] = inst_id
         if begin_ms:
             params["begin"] = int(begin_ms)
         return self.request("GET", "/api/v5/trade/fills", params=params)

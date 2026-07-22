@@ -70,11 +70,15 @@ class OKXTrader:
         self.readonly = False
 
         okx = config.get("okx", {})
+        self.execution_enabled = bool(okx.get("enabled", False))
         risk = okx.get("risk", {})
         execution = okx.get("execution", {})
         self.leverage = max(1.0, min(float(okx.get("leverage", 2)), 5.0))
         self.margin_mode = str(okx.get("margin_mode", "isolated"))
-        self.settlement_currency = str(okx.get("settlement_currency", "USDC")).upper()
+        self.settlement_currencies = tuple(
+            str(value).upper()
+            for value in okx.get("settlement_currencies", ["USDC", "USDT"])
+        )
         if self.margin_mode != "isolated":
             raise ValueError("Midas currently permits OKX stock perpetuals in isolated mode only")
         self.max_position_pct = float(risk.get("max_position_pct", 0.01))
@@ -171,32 +175,52 @@ class OKXTrader:
         return self._preheated
 
     def account_metrics(self) -> dict:
-        row = self.client.balance(self.settlement_currency)
-        detail = next(
-            (x for x in row.get("details", []) if x.get("ccy") == self.settlement_currency),
-            {},
-        )
+        row = self.client.balance()
+        stable = {
+            str(item.get("ccy")): {
+                "equity": float(item.get("eq") or 0),
+                "available": float(item.get("availEq") or item.get("availBal") or 0),
+            }
+            for item in row.get("details", [])
+            if item.get("ccy") in self.settlement_currencies
+        }
         return {
             "broker": "OKX",
             "environment": self.client.environment,
-            "settlement_currency": self.settlement_currency,
-            "settlement_equity": float(detail.get("eq") or 0),
-            "available_margin": float(detail.get("availEq") or detail.get("availBal") or 0),
-            "unrealized_pnl": float(detail.get("upl") or 0),
+            "settlement_assets": stable,
+            "stablecoin_equity": sum(item["equity"] for item in stable.values()),
+            "unrealized_pnl": sum(
+                float(item.get("upl") or 0)
+                for item in row.get("details", [])
+                if item.get("ccy") in self.settlement_currencies
+            ),
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
         }
 
     def _get_balance(self) -> float:
         try:
-            row = self.client.balance(self.settlement_currency)
+            row = self.client.balance()
+            return sum(
+                float(item.get("eq") or 0)
+                for item in row.get("details", [])
+                if item.get("ccy") in self.settlement_currencies
+            )
+        except Exception as exc:
+            logger.warning("获取 OKX 账户权益失败: %s", exc)
+            return 0.0
+
+    def _settlement_balance(self, instrument: OKXInstrument) -> float:
+        try:
+            row = self.client.balance(instrument.settle_currency)
             detail = next(
-                (x for x in row.get("details", []) if x.get("ccy") == self.settlement_currency),
+                (item for item in row.get("details", [])
+                 if item.get("ccy") == instrument.settle_currency),
                 {},
             )
             return float(detail.get("eq") or 0)
         except Exception as exc:
-            logger.warning("获取 OKX 账户权益失败: %s", exc)
+            logger.warning("获取 %s 保证金余额失败: %s", instrument.settle_currency, exc)
             return 0.0
 
     def _broker_daily_pnl(self) -> Optional[float]:
@@ -218,6 +242,9 @@ class OKXTrader:
         return bool(limits) and pnl <= -min(limits)
 
     def enable_trading(self):
+        if not self.execution_enabled:
+            self.paused = True
+            return False, "OKX 执行已由配置锁定（当前服务器返回合规限制 51155）"
         try:
             account = self.client.account_config()
         except Exception as exc:
@@ -376,10 +403,9 @@ class OKXTrader:
         if not funding_ok:
             return f"{symbol} 当前资金费率 {funding_rate:+.4%} 对 {direction} 不利，拒绝开仓"
 
-        balance = self._get_balance()
+        balance = self._settlement_balance(instrument)
         if balance <= 0:
-            self._pause_for_safety("account_balance_unavailable")
-            return "无法获取 OKX 账户权益，已暂停交易"
+            return f"{instrument.settle_currency} 结算权益不足，拒绝开仓"
         notional = balance * self.max_position_pct * self.leverage
         if self.max_order_notional > 0:
             notional = min(notional, self.max_order_notional)
@@ -427,6 +453,12 @@ class OKXTrader:
             order_id = str(result.get("ordId", ""))
             order = self.client.wait_order(instrument.inst_id, order_id)
         except Exception as exc:
+            if "51155" in str(exc):
+                self._pause_for_safety("okx_compliance_restriction")
+                self._notify(
+                    "⛔ [OKX 合规限制]\n交易所返回 51155，当前服务器地区无法交易股票永续。\n"
+                    "系统已暂停 OKX 新开仓；禁止通过代理绕过限制。"
+                )
             return f"{symbol} OKX 下单失败: {exc}"
 
         filled = Decimal(str(order.get("accFillSz") or "0"))
@@ -542,6 +574,11 @@ class OKXTrader:
         return count
 
     def update_trailing_stops(self) -> None:
+        try:
+            self.sync_positions_from_broker()
+        except Exception as exc:
+            logger.error("同步 OKX 持仓失败，暂不修改本地状态: %s", exc)
+            return
         for position in list(self.open_trades.values()):
             try:
                 ticker = self.client.ticker(self._instruments[position.symbol].inst_id)
@@ -558,12 +595,17 @@ class OKXTrader:
     def verify_protective_orders(self) -> bool:
         if not self.open_trades:
             return True
-        try:
-            algos = self.client.pending_algos("conditional") + self.client.pending_algos("oco")
-            protected = {str(row.get("instId", "")) for row in algos}
-        except Exception as exc:
-            logger.error("无法读取 OKX 止盈止损委托: %s", exc)
+        algos = []
+        successful_reads = 0
+        for order_type in ("conditional", "oco"):
+            try:
+                algos.extend(self.client.pending_algos(order_type))
+                successful_reads += 1
+            except Exception as exc:
+                logger.warning("读取 OKX %s 算法单失败: %s", order_type, exc)
+        if not successful_reads:
             return False
+        protected = {str(row.get("instId", "")) for row in algos}
         missing = [
             symbol for symbol in self.open_trades
             if self._instruments[symbol].inst_id not in protected
@@ -575,6 +617,11 @@ class OKXTrader:
         return True
 
     def check_daily_stop(self) -> bool:
+        try:
+            self.sync_positions_from_broker()
+        except Exception as exc:
+            logger.error("风控检查前无法同步 OKX 持仓: %s", exc)
+            return False
         if not self.verify_protective_orders():
             return True
         pnl = self.reconcile_daily_pnl()
@@ -621,8 +668,54 @@ class OKXTrader:
                 self.open_trades[symbol].current_price = mark
         for symbol in list(self.open_trades):
             if symbol not in seen:
-                self.open_trades.pop(symbol, None)
+                closed = self.open_trades.pop(symbol)
+                self._record_exchange_close(closed)
         return synced
+
+    def _record_exchange_close(self, position: OKXPosition) -> None:
+        """Recover an exchange-side TP/SL close that happened between polling cycles."""
+        instrument = self._instruments[position.symbol]
+        try:
+            fills = self.client.fills(
+                inst_id=instrument.inst_id,
+                begin_ms=int(position.entry_time.timestamp() * 1000),
+            )
+            expected_side = "sell" if position.direction == "long" else "buy"
+            candidates = [
+                row for row in fills
+                if row.get("side") == expected_side and float(row.get("fillPx") or 0) > 0
+            ]
+            candidates.sort(key=lambda row: int(row.get("ts") or 0), reverse=True)
+            fill = candidates[0] if candidates else {}
+            exit_price = float(fill.get("fillPx") or position.current_price or position.entry_price)
+            contracts = float(fill.get("fillSz") or position.contracts)
+            commission = abs(float(fill.get("fee") or 0))
+        except Exception as exc:
+            logger.warning("恢复 %s 交易所平仓明细失败: %s", position.symbol, exc)
+            exit_price = position.current_price or position.entry_price
+            contracts = position.contracts
+            commission = 0.0
+        sign = 1 if position.direction == "long" else -1
+        gross = (
+            (exit_price - position.entry_price)
+            * contracts
+            * position.contract_value
+            * sign
+        )
+        net = gross - commission
+        self.daily_pnl += net
+        if net < 0:
+            self.symbol_cooldown_until[position.symbol] = (
+                datetime.now(timezone.utc)
+                + timedelta(minutes=self.stop_reentry_cooldown_minutes)
+            )
+        self._record_exit(position, exit_price, net, gross, commission)
+        self._sync_session_state()
+        self._notify(
+            f"📤 [OKX 保护单已成交]\n品种：{instrument.inst_id}\n"
+            f"方向：{'做多' if position.direction == 'long' else '做空'}\n"
+            f"平仓价：{exit_price:.4f}\n净盈亏：${net:+.2f}"
+        )
 
     def sync_positions_from_ib(self) -> int:
         """Compatibility alias retained for the existing startup lifecycle."""

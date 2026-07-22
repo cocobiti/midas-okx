@@ -229,9 +229,16 @@ class ExperienceDB:
             conn.commit()
 
     def get_signal_summary(
-        self, trading_date: str, strong_threshold: float = 0.70
+        self,
+        trading_date: str,
+        strong_threshold: float = 0.70,
+        strong_sell_threshold: Optional[float] = None,
     ) -> dict:
         """Summarize one New York trading day's scans for threshold calibration."""
+        short_threshold = (
+            1.0 - float(strong_threshold)
+            if strong_sell_threshold is None else float(strong_sell_threshold)
+        )
         start_et = datetime.strptime(trading_date, "%Y-%m-%d").replace(
             tzinfo=ZoneInfo("America/New_York")
         )
@@ -239,31 +246,45 @@ class ExperienceDB:
         end_utc = start_utc + timedelta(days=1)
         with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute(
-                """SELECT COUNT(*), MAX(score),
-                          SUM(CASE WHEN score >= ? THEN 1 ELSE 0 END),
-                          SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END)
+                """SELECT COUNT(*), MAX(score), MIN(score),
+                          SUM(CASE WHEN score >= ? OR score <= ? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN (score >= ? AND score < ?)
+                                     OR (score > ? AND score <= ?) THEN 1 ELSE 0 END)
                    FROM signal_scenes
                    WHERE observed_at >= ? AND observed_at < ?""",
                 (
                     float(strong_threshold),
+                    short_threshold,
                     max(0.0, float(strong_threshold) - 0.05),
                     float(strong_threshold),
+                    short_threshold,
+                    min(1.0, short_threshold + 0.05),
                     start_utc.isoformat(),
                     end_utc.isoformat(),
                 ),
             ).fetchone()
-            top = conn.execute(
-                """SELECT symbol, MAX(score) AS best
+            ranked = conn.execute(
+                """SELECT symbol, score
                    FROM signal_scenes
                    WHERE observed_at >= ? AND observed_at < ?
-                   GROUP BY symbol ORDER BY best DESC LIMIT 5""",
+                   ORDER BY ABS(score - 0.5) DESC""",
                 (start_utc.isoformat(), end_utc.isoformat()),
             ).fetchall()
+        top = []
+        seen = set()
+        for symbol, score in ranked:
+            if symbol in seen:
+                continue
+            seen.add(symbol)
+            top.append((symbol, score))
+            if len(top) == 5:
+                break
         return {
             "observations": int(row[0] or 0),
             "max_score": round(float(row[1] or 0), 4),
-            "strong_count": int(row[2] or 0),
-            "near_count": int(row[3] or 0),
+            "min_score": round(float(row[2] if row[2] is not None else 1), 4),
+            "strong_count": int(row[3] or 0),
+            "near_count": int(row[4] or 0),
             "top_symbols": [(symbol, round(float(score), 4)) for symbol, score in top],
         }
 

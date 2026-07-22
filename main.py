@@ -308,6 +308,7 @@ PAUSE_REASON_LABELS = {
     "operator_stopped": "你要求停止交易",
     "daily_loss_limit": "日内亏损达到风控上限",
     "account_balance_unavailable": "IBKR 账户净值暂不可用",
+    "okx_compliance_restriction": "OKX 拒绝当前服务器地区交易股票永续（51155）",
     "broker_state_conflict": "IBKR 与本地持仓或订单状态冲突",
     "entry_partial_fill": "入场订单发生部分成交",
     "entry_partial_cancel": "部分成交后的入场订单被取消",
@@ -612,7 +613,7 @@ async def init_core():
         "数据预热完成: %s（执行报价就绪 %s/%s）",
         preheated,
         state.trader._preheat_data_count,
-        len(CONFIG["symbols"]),
+        len(getattr(state.trader, "tradable_symbols", CONFIG["symbols"])),
     )
 
     # 工具注入
@@ -889,6 +890,7 @@ async def job_daily_review():
     signal_summary = state.experience.get_signal_summary(
         today,
         float(CONFIG.get("signal_thresholds", {}).get("strong_buy", 0.70)),
+        float(CONFIG.get("signal_thresholds", {}).get("strong_sell", 0.30)),
     )
     win_rate_str = summary.get("win_rate", "0%").strip('%')
     win_rate = float(win_rate_str) / 100 if win_rate_str else 0.0
@@ -917,10 +919,11 @@ async def job_daily_review():
         f"今日胜率：{win_rate*100:.1f}%\n"
         f"今日交易标的：{symbols_str}\n"
         f"信号观察数：{signal_summary['observations']} 条\n"
-        f"最高信号分：{signal_summary['max_score']:.3f}\n"
-        f"强信号次数：{signal_summary['strong_count']} 次\n"
-        f"临界信号(阈值下方0.05内)：{signal_summary['near_count']} 次\n"
-        f"最高标的：{html.escape(top_scores)}\n"
+        f"多头最高分：{signal_summary['max_score']:.3f}\n"
+        f"空头最低分：{signal_summary['min_score']:.3f}\n"
+        f"双向强信号次数：{signal_summary['strong_count']} 次\n"
+        f"双向临界信号(距阈值0.05内)：{signal_summary['near_count']} 次\n"
+        f"偏离中性最强标的：{html.escape(top_scores)}\n"
         f"━━━━━━━━━━━━━━\n"
     )
     

@@ -80,16 +80,17 @@ data:
 
 # ─── 执行 ───
 execution:
-  broker: "okx"                    # ibkr / okx；策略层保持共用
+  broker: "ibkr"                   # OKX 当前受服务器地区 51155 限制，暂回 IBKR 模拟盘
   liquidate_on_shutdown: false  # 服务重启时保留 broker 端保护单，不盲目强平
   max_quote_age_seconds: 15     # 实盘模板会强制校验 IBKR 行情新鲜度
   max_spread_pct: 0.003         # 最大允许点差 0.30%
 
 # ─── OKX 股票永续（当前强制模拟盘） ───
 okx:
+  enabled: false                  # 迁移至合规地区并完成最小合约测试后才能打开
   environment: "demo"
   margin_mode: "isolated"       # 仅允许逐仓，避免单笔异常污染整个账户
-  settlement_currency: "USDC"  # 当前股票永续实际为 USDC 结算
+  settlement_currencies: ["USDC", "USDT"]  # 合约按各自结算币独立计算仓位
   leverage: 2                    # 首轮模拟仅 2x；代码硬上限 5x
   symbols:
     - AAPL
