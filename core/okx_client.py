@@ -30,6 +30,7 @@ class OKXInstrument:
     min_size: Decimal
     tick_size: Decimal
     state: str
+    settle_currency: str = "USDC"
     inst_family: str = ""
     group_id: str = ""
 
@@ -200,6 +201,7 @@ class OKXClient:
                     min_size=Decimal(str(row.get("minSz") or "0")),
                     tick_size=Decimal(str(row.get("tickSz") or "0")),
                     state=str(row.get("state", "")),
+                    settle_currency=str(row.get("settleCcy") or "USDC"),
                     inst_family=str(row.get("instFamily", "")),
                     group_id=str(row.get("groupId", "")),
                 )

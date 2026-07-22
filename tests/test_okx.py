@@ -15,6 +15,7 @@ INSTRUMENT = OKXInstrument(
     min_size=Decimal("1"),
     tick_size=Decimal("0.01"),
     state="live",
+    settle_currency="USDC",
     inst_family="AAPL-USDT",
 )
 
@@ -45,7 +46,7 @@ class FakeOKX:
         return {"perm": "read_only,trade", "posMode": "net_mode"}
 
     def balance(self, currency):
-        return {"totalEq": "10000", "details": [{"ccy": "USDT", "availBal": "9000"}]}
+        return {"totalEq": "10000", "details": [{"ccy": "USDC", "eq": "10000", "availEq": "9000"}]}
 
     def positions(self):
         return []

@@ -74,6 +74,7 @@ class OKXTrader:
         execution = okx.get("execution", {})
         self.leverage = max(1.0, min(float(okx.get("leverage", 2)), 5.0))
         self.margin_mode = str(okx.get("margin_mode", "isolated"))
+        self.settlement_currency = str(okx.get("settlement_currency", "USDC")).upper()
         if self.margin_mode != "isolated":
             raise ValueError("Midas currently permits OKX stock perpetuals in isolated mode only")
         self.max_position_pct = float(risk.get("max_position_pct", 0.01))
@@ -158,7 +159,10 @@ class OKXTrader:
                 break
             try:
                 quote = self.client.ticker(self._instruments[symbol].inst_id)
-                if float(quote.get("bidPx") or 0) > 0 and float(quote.get("askPx") or 0) > 0:
+                # Outside the stock-perpetual quoting session OKX may return an
+                # empty book with a valid timestamp.  Connectivity is enough
+                # for startup; every actual entry rechecks a fresh two-sided book.
+                if isinstance(quote, dict) and quote.get("ts"):
                     ready += 1
             except Exception as exc:
                 logger.warning("OKX %s 报价预热失败: %s", symbol, exc)
@@ -167,13 +171,17 @@ class OKXTrader:
         return self._preheated
 
     def account_metrics(self) -> dict:
-        row = self.client.balance("USDT")
-        detail = next((x for x in row.get("details", []) if x.get("ccy") == "USDT"), {})
+        row = self.client.balance(self.settlement_currency)
+        detail = next(
+            (x for x in row.get("details", []) if x.get("ccy") == self.settlement_currency),
+            {},
+        )
         return {
             "broker": "OKX",
             "environment": self.client.environment,
-            "total_equity_usd": float(row.get("totalEq") or 0),
-            "available_usdt": float(detail.get("availBal") or detail.get("availEq") or 0),
+            "settlement_currency": self.settlement_currency,
+            "settlement_equity": float(detail.get("eq") or 0),
+            "available_margin": float(detail.get("availEq") or detail.get("availBal") or 0),
             "unrealized_pnl": float(detail.get("upl") or 0),
             "leverage": self.leverage,
             "margin_mode": self.margin_mode,
@@ -181,7 +189,12 @@ class OKXTrader:
 
     def _get_balance(self) -> float:
         try:
-            return float(self.client.balance("USDT").get("totalEq") or 0)
+            row = self.client.balance(self.settlement_currency)
+            detail = next(
+                (x for x in row.get("details", []) if x.get("ccy") == self.settlement_currency),
+                {},
+            )
+            return float(detail.get("eq") or 0)
         except Exception as exc:
             logger.warning("获取 OKX 账户权益失败: %s", exc)
             return 0.0
@@ -445,7 +458,7 @@ class OKXTrader:
         self._sync_session_state()
         self._notify(
             "📈 [OKX 模拟盘已成交]\n"
-            f"品种：{symbol}-USDT-SWAP\n方向：{'做多' if direction == 'long' else '做空'}\n"
+            f"品种：{instrument.inst_id}\n方向：{'做多' if direction == 'long' else '做空'}\n"
             f"成交价：{average:.4f}\n名义金额：${actual_notional:.2f}\n"
             f"逐仓杠杆：{self.leverage:g}x\n止损：{position.stop_loss:.4f}\n"
             f"止盈：{position.take_profit:.4f}\n预估双边成本：{round_trip_cost:.3%}"

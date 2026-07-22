@@ -29,6 +29,17 @@ symbols:
   - DIS
   - NFLX
   - CRM
+  - ADBE
+  - HOOD
+  - MRVL
+  - NOW
+  - ORCL
+  - PLTR
+  - SPY
+  - ASTS
+  - CRCL
+  - CRWV
+  - AAOI
 
 # ─── 策略权重 ───
 weights:
@@ -78,6 +89,7 @@ execution:
 okx:
   environment: "demo"
   margin_mode: "isolated"       # 仅允许逐仓，避免单笔异常污染整个账户
+  settlement_currency: "USDC"  # 当前股票永续实际为 USDC 结算
   leverage: 2                    # 首轮模拟仅 2x；代码硬上限 5x
   symbols:
     - AAPL
@@ -88,12 +100,19 @@ okx:
     - META
     - GOOGL
     - AMZN
-    - COST
-    - LLY
-    - UNH
-    - NFLX
+    - ADBE
+    - HOOD
+    - MRVL
+    - NOW
+    - ORCL
+    - PLTR
+    - SPY
+    - ASTS
+    - CRCL
+    - CRWV
+    - AAOI
   risk:
-    max_position_pct: 0.01
+    max_position_pct: 0.10       # 2x 后单笔目标名义敞口约为结算权益的 20%
     max_order_notional_usd: 1000
     max_total_exposure_usd: 3000
     max_daily_loss_pct: 0.02
