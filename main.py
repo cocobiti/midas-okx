@@ -41,6 +41,8 @@ from ib_insync import IB
 
 from core.signals import ET, SignalEngine
 from core.trader import DayTrader
+from core.okx_client import OKXClient
+from core.okx_trader import OKXTrader
 from core.config_store import load_config
 from core.safety import load_runtime_safety, masked_account, validate_runtime_safety
 from core.trading_session import TradingSessionStore
@@ -74,6 +76,10 @@ logging.getLogger("eventkit").setLevel(logging.WARNING)
 CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
 CONFIG = load_config(CONFIG_PATH)
 
+EXECUTION_BROKER = str(CONFIG.get("execution", {}).get("broker", "ibkr")).strip().lower()
+if EXECUTION_BROKER not in {"ibkr", "okx"}:
+    raise ValueError("execution.broker 仅支持 ibkr 或 okx")
+
 RUNTIME = load_runtime_safety(CONFIG)
 TRADING_SESSION = TradingSessionStore(
     os.getenv("MIDAS_TRADING_SESSION", "data/trading_session.json")
@@ -100,13 +106,28 @@ def new_york_date(now: datetime | None = None) -> str:
     return moment.astimezone(ET).strftime("%Y-%m-%d")
 
 
+def execution_identity() -> tuple[str, str]:
+    """Persistent authorization identity must follow the order-routing broker."""
+    if EXECUTION_BROKER == "okx":
+        environment = str(CONFIG.get("okx", {}).get("environment", "demo")).lower()
+        return f"OKX-{environment.upper()}", f"okx-{environment}"
+    return CONFIG.get("account", ""), RUNTIME.mode
+
+
+def execution_symbols() -> list[str]:
+    if state.trader and getattr(state.trader, "tradable_symbols", None):
+        return list(state.trader.tradable_symbols)
+    return list(CONFIG.get("symbols", []))
+
+
 # ─── 全局状态 ───
 class AppState:
     def __init__(self):
         self.started_at = datetime.now(timezone.utc)
         self.ib = IB()
+        self.okx: OKXClient = None
         self.signals: SignalEngine = None
-        self.trader: DayTrader = None
+        self.trader = None
         self.experience: ExperienceDB = None
         self.router: AgentRouter = None
         self.scheduler: AsyncIOScheduler = None
@@ -127,12 +148,13 @@ state = AppState()
 
 
 def grant_trading_authorization() -> None:
-    if not state.trader or not CONFIG.get("account"):
+    account, mode = execution_identity()
+    if not state.trader or not account:
         raise RuntimeError("交易组件或账户尚未就绪")
     TRADING_SESSION.grant(
         new_york_date(),
-        CONFIG["account"],
-        RUNTIME.mode,
+        account,
+        mode,
         daily_start_balance=state.trader.daily_start_balance,
         daily_order_count=state.trader.daily_order_count,
         symbol_entry_counts=state.trader.daily_symbol_entries,
@@ -346,10 +368,11 @@ def trade_control_markup():
 def trading_control_card(action_result: str = "") -> str:
     trader = state.trader
     ib_connected = bool(state.ib and state.ib.isConnected())
+    auth_account, auth_mode = execution_identity()
     raw_session = TRADING_SESSION.load()
     authorized = bool(
-        CONFIG.get("account")
-        and TRADING_SESSION.authorized_intent(CONFIG["account"], RUNTIME.mode)
+        auth_account
+        and TRADING_SESSION.authorized_intent(auth_account, auth_mode)
     )
     active = bool(trader and not trader.paused)
     if state.ib_outage_active and authorized:
@@ -361,7 +384,10 @@ def trading_control_card(action_result: str = "") -> str:
     else:
         trading_state = "⏸️ 已暂停"
 
-    mode_label = "🧪 模拟盘" if RUNTIME.mode == "paper" else "💰 实盘"
+    if EXECUTION_BROKER == "okx":
+        mode_label = "🧪 OKX 模拟盘" if auth_mode == "okx-demo" else "💰 OKX 实盘"
+    else:
+        mode_label = "🧪 IBKR 模拟盘" if RUNTIME.mode == "paper" else "💰 IBKR 实盘"
     et_time = "尚未同步"
     market_state = "尚未同步"
     if state.signals:
@@ -379,7 +405,8 @@ def trading_control_card(action_result: str = "") -> str:
         "🎛️ <b>Midas 交易控制台</b>\n"
         "━━━━━━━━━━━━━━\n"
         f"运行环境：{mode_label}\n"
-        f"IB Gateway：{'🟢 已连接' if ib_connected else '🔴 未连接'}\n"
+        f"执行通道：{EXECUTION_BROKER.upper()}\n"
+        f"IB Gateway（监控/备用）：{'🟢 已连接' if ib_connected else '🔴 未连接'}\n"
         f"自动交易：{trading_state}\n"
         f"持续授权：{'🟢 有效' if authorized else '⚪ 未启用'}\n"
         f"最近状态：{html.escape(reason)}\n"
@@ -453,17 +480,22 @@ async def init_core():
         if state.prepared and not state.shutting_down and not state.ib_outage_active:
             state.ib_outage_active = True
             logger.warning("IB Gateway 断开连接！")
-            if state.trader:
+            if state.trader and EXECUTION_BROKER == "ibkr":
                 state.was_paused_before_disconnect = state.trader.paused
                 state.trader.paused = True
+            strategy_line = (
+                "策略引擎：已自动触发安全熔断 ⏸️"
+                if EXECUTION_BROKER == "ibkr"
+                else "OKX 执行：不受影响，继续按独立风控运行 🟢"
+            )
             msg = (
                 "🔴 [连接异常断开]\n"
                 "━━━━━━━━━━━━━━\n"
                 "检测到 IB Gateway 失去连接！\n"
-                "策略引擎：已自动触发安全熔断 ⏸️\n"
+                f"{strategy_line}\n"
                 "重连机制：正在后台持续尝试重连...\n"
                 "━━━━━━━━━━━━━━\n"
-                "💡 恢复连接后系统将自动恢复断开前的交易状态"
+                "💡 IBKR 执行模式恢复后会自动校验；OKX 模式无需等待 IB"
             )
             tg_notify(msg)
 
@@ -471,9 +503,10 @@ async def init_core():
         if state.prepared and not state.shutting_down and state.ib_outage_active:
             state.ib_outage_active = False
             logger.info("IB Gateway 重新连接成功！")
-            if state.trader:
+            if state.trader and EXECUTION_BROKER == "ibkr":
+                auth_account, auth_mode = execution_identity()
                 authorization = TRADING_SESSION.authorized_intent(
-                    CONFIG["account"], RUNTIME.mode
+                    auth_account, auth_mode
                 )
                 if authorization:
                     restored, restore_message = state.trader.enable_trading()
@@ -489,7 +522,11 @@ async def init_core():
                     state.trader.paused = True
                     state_str = "无持续交易授权，保持暂停 ⏸️"
             else:
-                state_str = "交易引擎初始化中"
+                state_str = (
+                    "OKX 执行保持独立运行"
+                    if state.trader and EXECUTION_BROKER == "okx"
+                    else "交易引擎初始化中"
+                )
             msg = (
                 "🟢 [连接已恢复]\n"
                 "━━━━━━━━━━━━━━\n"
@@ -508,19 +545,40 @@ async def init_core():
     state.signals = SignalEngine(
         state.ib,
         CONFIG,
-        require_fresh_bars=RUNTIME.is_live,
+        require_fresh_bars=(RUNTIME.is_live or EXECUTION_BROKER == "okx"),
     )
     logger.info("策略行情源=%s", state.signals.market_data_label)
-    state.trader = DayTrader(
-        state.ib,
-        CONFIG["account"],
-        state.signals,
-        CONFIG,
-        notifier=tg_notify,
-        runtime=RUNTIME,
-        authorization_revoker=revoke_trading_authorization,
-        session_state_updater=update_trading_session,
-    )
+    if EXECUTION_BROKER == "okx":
+        okx_environment = str(CONFIG.get("okx", {}).get("environment", "demo")).lower()
+        if okx_environment != "demo":
+            raise RuntimeError("当前部署强制 OKX environment=demo；实盘切换必须单独审计")
+        state.okx = OKXClient.from_env(okx_environment)
+        state.trader = OKXTrader(
+            state.okx,
+            state.signals,
+            CONFIG,
+            notifier=tg_notify,
+            authorization_revoker=revoke_trading_authorization,
+            session_state_updater=update_trading_session,
+        )
+        logger.info(
+            "执行通道=OKX environment=%s margin=%s leverage=%sx symbols=%s",
+            state.okx.environment,
+            state.trader.margin_mode,
+            state.trader.leverage,
+            ",".join(state.trader.tradable_symbols),
+        )
+    else:
+        state.trader = DayTrader(
+            state.ib,
+            CONFIG["account"],
+            state.signals,
+            CONFIG,
+            notifier=tg_notify,
+            runtime=RUNTIME,
+            authorization_revoker=revoke_trading_authorization,
+            session_state_updater=update_trading_session,
+        )
     state.experience = ExperienceDB("data/experience.db")
     state.trader.experience = state.experience  # 注入经验库引用，供 _record_exit 使用
 
@@ -570,7 +628,7 @@ async def init_core():
 
     state.prepared = True
 
-    # 启动时从 IB 同步已有持仓（防重启丢状态）
+    # 启动时从实际执行 broker 同步已有持仓（防重启丢状态）
     try:
         state.trader.sync_positions_from_ib()
     except Exception as e:
@@ -578,14 +636,15 @@ async def init_core():
 
     current_trading_date = new_york_date()
     raw_session = TRADING_SESSION.load()
-    saved_session = TRADING_SESSION.authorized_intent(CONFIG["account"], RUNTIME.mode)
+    auth_account, auth_mode = execution_identity()
+    saved_session = TRADING_SESSION.authorized_intent(auth_account, auth_mode)
     logger.info(
         "TRADING_AUTH_STARTUP present=%s authorized=%s mode_match=%s account_match=%s",
         bool(saved_session),
         raw_session.get("authorized") is True,
-        raw_session.get("mode") == RUNTIME.mode,
+        raw_session.get("mode") == auth_mode,
         raw_session.get("account_fingerprint")
-        == TRADING_SESSION._account_fingerprint(CONFIG["account"]),
+        == TRADING_SESSION._account_fingerprint(auth_account),
     )
     if saved_session:
         same_day = saved_session.get("trading_date") == current_trading_date
@@ -730,7 +789,7 @@ async def job_intraday_scan():
     ):
         return
 
-    for sym in CONFIG["symbols"]:
+    for sym in execution_symbols():
         # 放量异动检测 -> 临时更新 bias
         try:
             bars = state.signals._get_bars(sym, 50)
@@ -756,17 +815,30 @@ async def job_intraday_scan():
 
         action_result = "未达到自动开仓阈值"
         executed = False
+        direction = "none"
         if result.get("strong_buy", False):
             # 强信号 → 通知 + 自动开仓
+            direction = "long"
             action_result = state.trader.execute_signal(
                 sym, "long", f"信号分数 {score:.2f} layers={result.get('layers', {})}"
             )
             executed = action_result.startswith("已提交")
             logger.info(f"强买入信号: {action_result}")
+        elif result.get("strong_sell", False):
+            direction = "short"
+            action_result = state.trader.execute_signal(
+                sym, "short", f"空头信号分数 {score:.2f} layers={result.get('layers', {})}"
+            )
+            executed = action_result.startswith("已提交")
+            logger.info("强做空信号: %s", action_result)
         elif result.get("buy_signal", score >= float(
             CONFIG.get("signal_thresholds", {}).get("light_buy", 0.50)
         )):
-            logger.info(f"弱信号 {sym}: {score:.3f}")
+            direction = "long_watch"
+            logger.info(f"弱多头信号 {sym}: {score:.3f}")
+        elif result.get("sell_signal", False):
+            direction = "short_watch"
+            logger.info("弱空头信号 %s: %.3f", sym, score)
 
         scene_text = f"{sym} score={score:.3f} layers={result.get('layers', {})}"
         try:
@@ -775,6 +847,7 @@ async def job_intraday_scan():
                 "symbol": sym,
                 "score": score,
                 "layers": result.get("layers", {}),
+                "direction": direction,
                 "action_result": action_result,
                 "executed": executed,
                 "scene_vector": scene_text,
@@ -1257,6 +1330,8 @@ async def shutdown():
 
     if state.ib and state.ib.isConnected():
         state.ib.disconnect()
+    if state.okx:
+        state.okx.close()
 
     if state.tg_app:
         operations = []
@@ -1328,12 +1403,18 @@ async def main():
     print("DEBUG: Telegram Bot 完成", flush=True)
     if state.prepared and state.ib.isConnected() and state.tg_app:
         try:
-            mode_name = "实盘" if RUNTIME.is_live else "模拟盘"
-            access_name = "只读" if RUNTIME.readonly else "可下单"
+            if EXECUTION_BROKER == "okx":
+                mode_name = "OKX 模拟盘"
+                access_name = f"逐仓 {state.trader.leverage:g}x，可做多/做空"
+                account_name = "OKX-DEMO"
+            else:
+                mode_name = "IBKR 实盘" if RUNTIME.is_live else "IBKR 模拟盘"
+                access_name = "只读" if RUNTIME.readonly else "可下单"
+                account_name = masked_account(CONFIG.get("account", ""))
             await _send_telegram_with_retry(
                 "🟢 [Midas 已就绪]\n"
                 f"运行模式：{mode_name}（{access_name}）\n"
-                f"账户：{masked_account(CONFIG.get('account', ''))}\n"
+                f"执行账户：{account_name}\n"
                 f"API端口：{RUNTIME.port}\n"
                 f"策略行情：{state.signals.market_data_label}\n"
                 f"IB行情请求：{market_data_type_label(MARKET_DATA_TYPE)}\n"
@@ -1389,24 +1470,27 @@ async def main():
                 state.trader.daily_order_count = 0
                 state.trader.daily_symbol_entries = {}
                 state.trader.symbol_cooldown_until = {}
+                auth_account, auth_mode = execution_identity()
                 persistent_authorization = TRADING_SESSION.authorized_intent(
-                    CONFIG["account"], RUNTIME.mode
+                    auth_account, auth_mode
                 )
                 if persistent_authorization:
-                    if not state.ib_outage_active:
+                    broker_available = EXECUTION_BROKER == "okx" or not state.ib_outage_active
+                    if broker_available:
                         restored, restore_message = state.trader.enable_trading()
                         if not restored:
                             revoke_trading_authorization(
                                 f"new_day_restore_failed:{restore_message}"
                             )
-                    if not state.trader.paused or state.ib_outage_active:
+                    if not state.trader.paused or not broker_available:
                         grant_trading_authorization()
                 else:
                     state.trader.paused = True
                 state.signals.clear_news_bias()
                 logger.info(f"日重置完成: {today}")
                 if persistent_authorization and (
-                    not state.trader.paused or state.ib_outage_active
+                    not state.trader.paused
+                    or (EXECUTION_BROKER == "ibkr" and state.ib_outage_active)
                 ):
                     tg_notify(
                         "🌅 [新交易日已续行]\n"

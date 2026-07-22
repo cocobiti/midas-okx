@@ -40,9 +40,10 @@ weights:
 
 # ─── 信号阈值 ───
 signal_thresholds:
-  strong_buy: 0.70   # 总分 >= 0.70 强买入
-  light_buy: 0.50    # 总分 >= 0.50 轻仓
-  ignore: 0.50       # 总分 < 0.50 不操作
+  strong_buy: 0.66   # 总分 >= 0.66 自动做多
+  light_buy: 0.55    # 观察级多头信号
+  strong_sell: 0.34  # 总分 <= 0.34 自动做空
+  light_sell: 0.45   # 观察级空头信号
 
 # ─── 风控 ───
 risk:
@@ -68,9 +69,48 @@ data:
 
 # ─── 执行 ───
 execution:
+  broker: "okx"                    # ibkr / okx；策略层保持共用
   liquidate_on_shutdown: false  # 服务重启时保留 broker 端保护单，不盲目强平
   max_quote_age_seconds: 15     # 实盘模板会强制校验 IBKR 行情新鲜度
   max_spread_pct: 0.003         # 最大允许点差 0.30%
+
+# ─── OKX 股票永续（当前强制模拟盘） ───
+okx:
+  environment: "demo"
+  margin_mode: "isolated"       # 仅允许逐仓，避免单笔异常污染整个账户
+  leverage: 2                    # 首轮模拟仅 2x；代码硬上限 5x
+  symbols:
+    - AAPL
+    - TSLA
+    - NVDA
+    - MSFT
+    - AMD
+    - META
+    - GOOGL
+    - AMZN
+    - COST
+    - LLY
+    - UNH
+    - NFLX
+  risk:
+    max_position_pct: 0.01
+    max_order_notional_usd: 1000
+    max_total_exposure_usd: 3000
+    max_daily_loss_pct: 0.02
+    max_daily_loss_usd: 200
+    max_concurrent_positions: 3
+    max_daily_order_count: 20
+    max_entries_per_symbol_per_day: 4
+    stop_reentry_cooldown_minutes: 10
+    stop_loss_pct: 0.006
+    take_profit_pct: 0.014
+  execution:
+    max_quote_age_seconds: 10
+    max_spread_pct: 0.002        # 超过 0.20% 不追单
+    limit_cross_pct: 0.0008      # IOC 最多跨价 8 bps
+    taker_fee_rate: 0.0005       # API 读取失败时按 0.05% 保守估算
+    min_edge_over_cost: 3.0      # 止盈空间至少为预计成本的 3 倍
+    max_adverse_funding_rate: 0.001
 
 # ─── 经验库 ───
 experience:
@@ -85,7 +125,7 @@ schedule:
   premarket_analysis: "9:00"    # 盘前 bias 分析（保留给展示/兼容）
   dynamic_bias_hours: [9, 11, 13, 15]
   entry_start: "9:35"           # 策略允许新开仓的起始时间
-  intraday_scan: 5              # 盘中扫描间隔（分钟）
+  intraday_scan: 2              # OKX 模拟盘每 2 分钟扫描；仍只在 NYSE 常规时段开仓
   force_exit_minutes_before_close: 10  # 正常/提前收盘均提前 10 分钟平仓
   daily_review: "16:30"         # 盘后复盘
   weekly_weights: "sat 12:00"   # 周度权重调整

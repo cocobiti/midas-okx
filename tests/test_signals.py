@@ -38,6 +38,7 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(self.engine.warmup_bars, 60)
         self.assertEqual(self.engine.history_days, 20)
         self.assertEqual(self.engine.STRONG_BUY, 0.8)
+        self.assertAlmostEqual(self.engine.STRONG_SELL, 0.2)
         self.assertAlmostEqual(sum(self.engine.WEIGHTS.values()), 1.0)
 
     def test_trend_neutral_is_not_one(self):
@@ -100,6 +101,10 @@ class SignalTests(unittest.TestCase):
         self.assertIs(type(result["score"]), float)
         self.assertIs(type(result["buy_signal"]), bool)
         self.assertIs(type(result["strong_buy"]), bool)
+        self.assertIs(type(result["short_score"]), float)
+        self.assertIs(type(result["sell_signal"]), bool)
+        self.assertIs(type(result["strong_sell"]), bool)
+        self.assertAlmostEqual(result["short_score"], 1.0 - result["score"], places=4)
         self.assertTrue(all(type(value) is float for value in result["layers"].values()))
 
 

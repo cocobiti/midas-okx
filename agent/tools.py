@@ -152,6 +152,11 @@ class ToolExecutor:
         return "\n".join(lines)
 
     def tool_get_balance(self, args: dict) -> str:
+        if self.trader and hasattr(self.trader, "account_metrics"):
+            try:
+                return _json_dumps(self.trader.account_metrics())
+            except Exception as e:
+                return f"获取 OKX 账户数据失败: {e}"
         if not self.ib or not self.ib.isConnected():
             return "IB 未连接"
         try:
@@ -234,12 +239,13 @@ class ToolExecutor:
                 positions = len(self.trader.open_trades)
                 daily_orders = int(getattr(self.trader, "daily_order_count", 0))
             ib_state = "已连接" if self.ib and self.ib.isConnected() else "未连接"
+            broker_name = "OKX" if self.trader and hasattr(self.trader, "client") else "IBKR"
             return (
                 f"当前美东时间：{now.strftime('%Y-%m-%d %H:%M:%S %Z')} "
                 f"{weekdays[now.weekday()]}\n"
                 f"市场状态：{session_text}；当前是否开盘={'是' if market_open else '否'}；"
                 f"是否允许新开仓时段={'是' if entry_window else '否'}\n"
-                f"交易系统：{trader_state}；IB Gateway={ib_state}；"
+                f"交易系统：{trader_state}；执行通道={broker_name}；IB Gateway(备用/监控)={ib_state}；"
                 f"当前持仓={positions}；今日已提交开仓={daily_orders}"
             )
         except Exception as exc:
@@ -378,6 +384,8 @@ class ToolExecutor:
     def tool_set_risk_params(self, args: dict) -> str:
         if not self.config:
             return "配置未初始化"
+        if self.trader and hasattr(self.trader, "client"):
+            return "OKX 风控参数禁止通过对话热修改；请修改 okx.risk 并经测试后重启"
         if self.trader and getattr(self.trader, "live_mode", False):
             return "实盘禁止通过 Agent 修改风控；请人工修改配置并重启核验"
             
@@ -428,6 +436,22 @@ class ToolExecutor:
         )
 
     def tool_get_open_orders(self, args: dict) -> str:
+        if self.trader and hasattr(self.trader, "open_orders"):
+            try:
+                orders = self.trader.open_orders()
+            except Exception as exc:
+                return f"获取 OKX 挂单失败: {exc}"
+            if not orders:
+                return "当前无 OKX 普通挂单；止盈止损由交易所附加算法单保护"
+            lines = ["| 订单ID | 合约 | 方向 | 数量 | 类型 | 价格 |"]
+            lines.append("|------|------|------|------|------|------|")
+            for order in orders:
+                lines.append(
+                    f"| {order.get('ordId', '')} | {order.get('instId', '')} | "
+                    f"{order.get('side', '')} | {order.get('sz', '')} | "
+                    f"{order.get('ordType', '')} | {order.get('px', '')} |"
+                )
+            return "\n".join(lines)
         if not self.ib or not self.ib.isConnected():
             return "IB 未连接"
         orders = self.ib.openOrders()

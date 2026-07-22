@@ -127,6 +127,8 @@ class SignalEngine:
         thresholds = config.get("signal_thresholds", {})
         self.STRONG_BUY = thresholds.get("strong_buy", 0.70)
         self.LIGHT_BUY = thresholds.get("light_buy", 0.50)
+        self.STRONG_SELL = thresholds.get("strong_sell", 1.0 - self.STRONG_BUY)
+        self.LIGHT_SELL = thresholds.get("light_sell", 1.0 - self.LIGHT_BUY)
         
         self.watched = config.get("symbols", [])
         data_config = config.get("data", {})
@@ -352,18 +354,26 @@ class SignalEngine:
     def evaluate(self, symbol: str) -> dict:
         now = self.et_now()
         if not self.is_market_hours(now):
-            return {"symbol": symbol, "score": 0.0, "buy_signal": False,
+            return {"symbol": symbol, "score": 0.0, "short_score": 0.0,
+                    "buy_signal": False, "strong_buy": False,
+                    "sell_signal": False, "strong_sell": False,
                     "message": "non-market hours", "layers": {}}
         if not self._data_ready.get(symbol, False):
-            return {"symbol": symbol, "score": 0.0, "buy_signal": False,
+            return {"symbol": symbol, "score": 0.0, "short_score": 0.0,
+                    "buy_signal": False, "strong_buy": False,
+                    "sell_signal": False, "strong_sell": False,
                     "message": "data not warmed", "layers": {}}
 
         bars = self._get_bars(symbol, 100)
         if not bars or len(bars) < max(50, self.warmup_bars):
-            return {"symbol": symbol, "score": 0.0, "buy_signal": False,
+            return {"symbol": symbol, "score": 0.0, "short_score": 0.0,
+                    "buy_signal": False, "strong_buy": False,
+                    "sell_signal": False, "strong_sell": False,
                     "message": "insufficient data", "layers": {}}
         if self.require_fresh_bars and not self._bars_are_fresh(bars, now=now):
-            return {"symbol": symbol, "score": 0.0, "buy_signal": False,
+            return {"symbol": symbol, "score": 0.0, "short_score": 0.0,
+                    "buy_signal": False, "strong_buy": False,
+                    "sell_signal": False, "strong_sell": False,
                     "message": "stale signal bars", "layers": {}}
 
         l1 = self._trend_score(bars)
@@ -377,10 +387,14 @@ class SignalEngine:
                  + l5 * self.WEIGHTS["news"])
 
         score_value = float(score)
+        short_score = 1.0 - score_value
         return {
             "symbol": symbol, "score": round(score_value, 4),
+            "short_score": round(short_score, 4),
             "buy_signal": bool(score_value >= float(self.LIGHT_BUY)),
             "strong_buy": bool(score_value >= float(self.STRONG_BUY)),
+            "sell_signal": bool(score_value <= float(self.LIGHT_SELL)),
+            "strong_sell": bool(score_value <= float(self.STRONG_SELL)),
             "layers": {
                 "trend": round(float(l1), 3), "mean_rev": round(float(l2), 3),
                 "liquidity": round(float(l3), 3), "mtf": round(float(l4), 3),
