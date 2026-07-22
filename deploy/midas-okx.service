@@ -1,0 +1,31 @@
+[Unit]
+Description=Midas OKX 股票永续模拟盘 Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/midas-okx
+UMask=0077
+Environment="PATH=/opt/midas-okx/venv/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-/opt/midas-okx/.env
+ExecStartPre=/bin/bash -c "mkdir -p /opt/midas-okx/logs /opt/midas-okx/data"
+ExecStartPre=/usr/bin/touch /opt/midas-okx/data/heartbeat
+ExecStart=/opt/midas-okx/venv/bin/python main.py
+Restart=on-failure
+RestartSec=10
+MemoryMax=1G
+CPUQuota=150%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+StandardOutput=append:/opt/midas-okx/logs/midas.stdout.log
+StandardError=append:/opt/midas-okx/logs/midas.stderr.log
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -175,7 +175,7 @@ class AgentRouter:
             choice = resp.choices[0]
 
             result = {"content": choice.message.content or ""}
-            
+
             if hasattr(choice.message, "reasoning_content") and choice.message.reasoning_content:
                 result["reasoning_content"] = choice.message.reasoning_content
 

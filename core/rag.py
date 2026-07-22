@@ -154,7 +154,7 @@ class ExperienceDB:
             raise ValueError("record_trade 仅接受已平仓交易，请使用 record_signal_scene")
         with closing(sqlite3.connect(self.db_path)) as conn:
             cursor = conn.execute(
-                """INSERT INTO trades 
+                """INSERT INTO trades
                 (symbol, direction, entry_time, entry_price, exit_time, exit_price,
                  gross_pnl, commission, pnl, pnl_pct, reason, scene_vector)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",

@@ -1,5 +1,5 @@
 [Unit]
-Description=每五分钟检查并同步 Midas 代码
+Description=每五分钟检查并同步 Midas OKX 代码
 
 [Timer]
 OnBootSec=3min
@@ -7,7 +7,7 @@ OnUnitActiveSec=5min
 AccuracySec=30s
 RandomizedDelaySec=30s
 Persistent=true
-Unit=midas-auto-sync.service
+Unit=midas-okx-auto-sync.service
 
 [Install]
 WantedBy=timers.target

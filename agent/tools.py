@@ -340,10 +340,10 @@ class ToolExecutor:
             symbol = self._normalize_symbol(args.get("symbol"))
         except ConfigError as exc:
             return f"拒绝添加股票：{exc}"
-        
+
         if symbol in self.config.get("symbols", []):
             return f"{symbol} 已在关注列表中"
-            
+
         try:
             quote = self.signals.latest_quote(symbol)
             bid = float(getattr(quote, "bid", 0) or 0) if quote else 0.0
@@ -363,10 +363,10 @@ class ToolExecutor:
             symbol = self._normalize_symbol(args.get("symbol"))
         except ConfigError as exc:
             return f"拒绝移除股票：{exc}"
-            
+
         if symbol not in self.config.get("symbols", []):
             return f"{symbol} 不在关注列表中"
-            
+
         if self.trader:
             if symbol in self.trader.open_trades:
                 return f"拒绝移除 {symbol}：当前存在本地持仓"
@@ -388,7 +388,7 @@ class ToolExecutor:
             return "OKX 风控参数禁止通过对话热修改；请修改 okx.risk 并经测试后重启"
         if self.trader and getattr(self.trader, "live_mode", False):
             return "实盘禁止通过 Agent 修改风控；请人工修改配置并重启核验"
-            
+
         requested = {
             key: args[key]
             for key in [

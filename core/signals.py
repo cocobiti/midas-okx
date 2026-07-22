@@ -62,24 +62,24 @@ def fetch_batch(symbols: list, days: int = 5) -> Dict[str, list]:
         # 使用 yf.download 批量极速拉取数据
         data = yf.download(symbols, interval='5m', period=f'{days}d', group_by='ticker', auto_adjust=False, progress=False)
         tz_et = pytz.timezone('America/New_York')
-        
+
         is_multi = len(symbols) > 1
         for sym in symbols:
             df = data[sym] if is_multi else data
             if df.empty:
                 continue
-            
+
             bars = []
             for idx, row in df.iterrows():
                 if math.isnan(row.get('Open', float('nan'))):
                     continue
-                
+
                 dt = idx.to_pydatetime()
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc).astimezone(tz_et)
                 else:
                     dt = dt.astimezone(tz_et)
-                    
+
                 bars.append(BarData(
                     time=dt,
                     open=float(row['Open']),
@@ -129,7 +129,7 @@ class SignalEngine:
         self.LIGHT_BUY = thresholds.get("light_buy", 0.50)
         self.STRONG_SELL = thresholds.get("strong_sell", 1.0 - self.STRONG_BUY)
         self.LIGHT_SELL = thresholds.get("light_sell", 1.0 - self.LIGHT_BUY)
-        
+
         self.watched = config.get("symbols", [])
         data_config = config.get("data", {})
         self.warmup_bars = data_config.get("warmup_bars", config.get("warmup_bars", 50))

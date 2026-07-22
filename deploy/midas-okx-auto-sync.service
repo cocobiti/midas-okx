@@ -1,0 +1,21 @@
+[Unit]
+Description=Midas OKX 代码自动同步到 GitHub
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/midas-okx/.git
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/midas-okx
+Environment=MIDAS_REPO_DIR=/opt/midas-okx
+Environment=MIDAS_GIT_REMOTE=origin
+Environment=MIDAS_GIT_BRANCH=main
+Environment=MIDAS_GIT_LOCK_FILE=/run/lock/midas-okx-auto-sync.lock
+ExecStart=/usr/bin/bash /opt/midas-okx/scripts/auto_sync.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/midas-okx /run/lock

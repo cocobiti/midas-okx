@@ -376,7 +376,7 @@ def trading_control_card(action_result: str = "") -> str:
         and TRADING_SESSION.authorized_intent(auth_account, auth_mode)
     )
     active = bool(trader and not trader.paused)
-    if state.ib_outage_active and authorized:
+    if EXECUTION_BROKER == "ibkr" and state.ib_outage_active and authorized:
         trading_state = "🟡 临时暂停，IB 重连后自动恢复"
     elif active and authorized:
         trading_state = "🟢 已启动（持续授权）"
@@ -400,6 +400,16 @@ def trading_control_card(action_result: str = "") -> str:
             pass
     positions = len(trader.open_trades) if trader else 0
     daily_orders = int(getattr(trader, "daily_order_count", 0)) if trader else 0
+    broker_status = (
+        f"OKX API：{'🟢 已认证' if state.okx else '🔴 未初始化'}"
+        if EXECUTION_BROKER == "okx"
+        else f"IB Gateway：{'🟢 已连接' if ib_connected else '🔴 未连接'}"
+    )
+    risk_config = (
+        CONFIG.get("okx", {}).get("risk", {})
+        if EXECUTION_BROKER == "okx"
+        else CONFIG.get("risk", CONFIG)
+    )
     reason = trading_pause_reason_label(raw_session.get("reason", ""))
     result_line = f"\n<b>操作结果：</b>{html.escape(action_result)}\n" if action_result else ""
     return (
@@ -407,13 +417,13 @@ def trading_control_card(action_result: str = "") -> str:
         "━━━━━━━━━━━━━━\n"
         f"运行环境：{mode_label}\n"
         f"执行通道：{EXECUTION_BROKER.upper()}\n"
-        f"IB Gateway（监控/备用）：{'🟢 已连接' if ib_connected else '🔴 未连接'}\n"
+        f"{broker_status}\n"
         f"自动交易：{trading_state}\n"
         f"持续授权：{'🟢 有效' if authorized else '⚪ 未启用'}\n"
         f"最近状态：{html.escape(reason)}\n"
         f"市场状态：{market_state}\n"
         f"美东时间：<code>{html.escape(et_time)}</code>\n"
-        f"当前持仓：{positions} / {CONFIG.get('risk', CONFIG).get('max_concurrent_positions', 0)}\n"
+        f"当前持仓：{positions} / {risk_config.get('max_concurrent_positions', 0)}\n"
         f"今日开仓：{daily_orders} 笔"
         f"{result_line}"
         "━━━━━━━━━━━━━━\n"
@@ -430,8 +440,132 @@ def update_heartbeat() -> None:
 
 
 # ─── 核心初始化 ───
+async def init_okx_core():
+    """Initialize the standalone OKX runtime without connecting to IB Gateway."""
+    okx_environment = str(CONFIG.get("okx", {}).get("environment", "demo")).lower()
+    if okx_environment != "demo":
+        raise RuntimeError("Mac/standalone release only permits OKX demo trading")
+
+    state.signals = SignalEngine(None, CONFIG, require_fresh_bars=True)
+    state.okx = OKXClient.from_env(okx_environment)
+    state.trader = OKXTrader(
+        state.okx,
+        state.signals,
+        CONFIG,
+        notifier=tg_notify,
+        authorization_revoker=revoke_trading_authorization,
+        session_state_updater=update_trading_session,
+    )
+    logger.info(
+        "独立执行通道=OKX environment=%s margin=%s leverage=%sx symbols=%s",
+        state.okx.environment,
+        state.trader.margin_mode,
+        state.trader.leverage,
+        ",".join(state.trader.tradable_symbols),
+    )
+
+    state.experience = ExperienceDB("data/experience.db")
+    state.trader.experience = state.experience
+    if state.router is None:
+        state.router = AgentRouter()
+        state.router.scheduler = state.scheduler
+    state.router.experience = state.experience
+
+    logger.info("OKX 信号数据预热中...")
+    try:
+        ready = await asyncio.wait_for(asyncio.to_thread(state.signals.warmup), timeout=45)
+    except Exception as exc:
+        logger.warning("信号层预热超时或失败: %s", exc)
+        ready = 0
+    try:
+        preheated = await asyncio.wait_for(
+            state.trader.preheat_async(
+                timeout=25,
+                should_stop=lambda: state.shutting_down,
+            ),
+            timeout=30,
+        )
+    except Exception as exc:
+        logger.warning("OKX 执行报价预热失败: %s", exc)
+        preheated = False
+    logger.info(
+        "OKX 预热完成: signals=%s/%s execution=%s (%s/%s)",
+        ready,
+        len(CONFIG["symbols"]),
+        preheated,
+        state.trader._preheat_data_count,
+        len(state.trader.tradable_symbols),
+    )
+
+    tools.ib = None
+    tools.trader = state.trader
+    tools.signals = state.signals
+    tools.experience = state.experience
+    tools.scheduler = state.scheduler
+    tools.config = CONFIG
+    tools.config_path = CONFIG_PATH
+    tools.on_trading_enabled = grant_trading_authorization
+    tools.on_trading_disabled = revoke_trading_authorization
+
+    state.prepared = True
+    try:
+        state.trader.sync_positions_from_broker()
+    except Exception as exc:
+        logger.warning("启动同步 OKX 持仓失败: %s", exc)
+
+    current_trading_date = new_york_date()
+    raw_session = TRADING_SESSION.load()
+    auth_account, auth_mode = execution_identity()
+    saved_session = TRADING_SESSION.authorized_intent(auth_account, auth_mode)
+    logger.info(
+        "TRADING_AUTH_STARTUP present=%s authorized=%s mode_match=%s account_match=%s",
+        bool(saved_session),
+        raw_session.get("authorized") is True,
+        raw_session.get("mode") == auth_mode,
+        raw_session.get("account_fingerprint")
+        == TRADING_SESSION._account_fingerprint(auth_account),
+    )
+    if saved_session:
+        same_day = saved_session.get("trading_date") == current_trading_date
+        state.trader.daily_start_balance = (
+            float(saved_session.get("daily_start_balance", 0) or 0) if same_day else 0.0
+        )
+        state.trader.daily_order_count = (
+            int(saved_session.get("daily_order_count", 0) or 0) if same_day else 0
+        )
+        state.trader.daily_symbol_entries = (
+            {
+                str(symbol).upper(): max(0, int(count))
+                for symbol, count in saved_session.get("symbol_entry_counts", {}).items()
+            }
+            if same_day else {}
+        )
+        state.trader.symbol_cooldown_until = {}
+        if same_day:
+            for symbol, value in saved_session.get("symbol_cooldown_until", {}).items():
+                try:
+                    parsed = datetime.fromisoformat(str(value))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    if parsed > datetime.now(timezone.utc):
+                        state.trader.symbol_cooldown_until[str(symbol).upper()] = parsed
+                except (TypeError, ValueError):
+                    logger.warning("忽略损坏的 %s 冷却时间: %r", symbol, value)
+        restored, restore_message = state.trader.enable_trading()
+        if restored:
+            grant_trading_authorization()
+            state.startup_trading_status = "已自动恢复 OKX 模拟盘持续授权 🚀"
+        else:
+            revoke_trading_authorization(f"restart_restore_failed:{restore_message}")
+            state.startup_trading_status = f"恢复授权失败，保持暂停：{restore_message}"
+    logger.info("Midas OKX 独立版就绪")
+
+
 async def init_core():
     """初始化 IB 连接 + 预热 + 策略引擎"""
+    if EXECUTION_BROKER == "okx":
+        await init_okx_core()
+        return
     logger.info("连接 IB...")
     await state.ib.connectAsync(
         host=os.getenv("IBKR_HOST", "127.0.0.1"),
@@ -718,7 +852,7 @@ async def _fetch_and_score(symbols: list):
         if not news_summaries:
             logger.info("Alpaca 未返回相关品种新闻，新闻层保持中性")
             return
-                
+
         prompt = (
             f"今天日期 {new_york_date()}。\n"
             f"请分析以下美股品种的短期情绪 bias (0-1分)，0=强烈看空，1=强烈看多。\n"
@@ -729,10 +863,10 @@ async def _fetch_and_score(symbols: list):
         prompt += "\n返回纯 JSON 格式: {\"AAPL\": 0.6, \"TSLA\": 0.3}"
 
         results = await asyncio.to_thread(llm.analyze_dual, prompt, 30.0)
-        
+
         import json, re as _re
         bias_map = {}
-        
+
         for m_name, resp in results.items():
             if resp:
                 parsed = llm.extract_json(resp)
@@ -749,7 +883,7 @@ async def _fetch_and_score(symbols: list):
                             pass
                 else:
                     logger.warning(f"动态分析 {m_name} JSON 解析失败, 原始响应: {resp[:100]}")
-                    
+
         if bias_map:
             avg_map = {}
             for sym, vals in bias_map.items():
@@ -881,7 +1015,7 @@ async def job_daily_review():
     """盘后复盘 (16:30)"""
     if not state.prepared:
         return
-    
+
     # 记录当日总盈亏；佣金报告若异常延迟，盘后按已收到金额完成归档。
     state.trader.flush_pending_commissions(force=True)
     today = new_york_date()
@@ -897,16 +1031,16 @@ async def job_daily_review():
     total_trades = summary.get("total_trades", 0)
     symbols = summary.get("symbols", [])
     symbols_str = ", ".join(symbols) if symbols else "无"
-    
+
     state.experience.record_daily_pnl(today, pnl, total_trades, win_rate)
-    
+
     try:
         review = await asyncio.to_thread(state.router.daily_review_with_llm)
     except Exception as e:
         review = f"复盘生成失败: {e}"
-        
+
     logger.info(f"盘后复盘: {review[:200]}...")
-    
+
     emoji = "🟩" if pnl > 0 else "🟥"
     top_scores = ", ".join(
         f"{symbol} {score:.3f}" for symbol, score in signal_summary["top_symbols"]
@@ -926,7 +1060,7 @@ async def job_daily_review():
         f"偏离中性最强标的：{html.escape(top_scores)}\n"
         f"━━━━━━━━━━━━━━\n"
     )
-    
+
     # 推送到 Telegram
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if state.tg_app and chat_id:
@@ -950,25 +1084,34 @@ async def job_morning_card():
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not chat_id:
         return
-        
+
     try:
         balance = state.trader._get_balance()
-        status = "🟢 正常" if state.ib.isConnected() else "🔴 未连接"
-        
+        status = (
+            "🟢 已认证" if EXECUTION_BROKER == "okx" and state.okx
+            else ("🟢 正常" if state.ib.isConnected() else "🔴 未连接")
+        )
+        risk_config = (
+            CONFIG.get("okx", {}).get("risk", {})
+            if EXECUTION_BROKER == "okx"
+            else CONFIG.get("risk", CONFIG)
+        )
+        broker_label = "OKX API" if EXECUTION_BROKER == "okx" else "IB Gateway"
+
         msg = (
             f"🌅 <b>Midas · 早盘概览</b>\n"
             f"━━━━━━━━━━━━━━\n"
             f"<b>当前总资金：</b>${balance:,.2f}\n"
-            f"<b>IB Gateway：</b>{status}\n"
-            f"<b>风控最大日损：</b>{CONFIG.get('risk', CONFIG).get('max_daily_loss_pct', 0.03)*100:.2f}%\n"
+            f"<b>{broker_label}：</b>{status}\n"
+            f"<b>风控最大日损：</b>{risk_config.get('max_daily_loss_pct', 0.03)*100:.2f}%\n"
             f"<b>自动交易：</b>{'🟢 已启动（持续授权）' if state.trader and not state.trader.paused else '⏸️ 已暂停'}\n"
             f"━━━━━━━━━━━━━━\n"
             f"可使用下方按钮查看或调整运行状态。"
         )
-        
+
         await state.tg_app.bot.send_message(
-            chat_id=chat_id, 
-            text=msg, 
+            chat_id=chat_id,
+            text=msg,
             reply_markup=trade_control_markup(),
             parse_mode='HTML'
         )
@@ -1039,7 +1182,7 @@ async def start_tg_bot():
         async def handle_message(update: Update, context):
             text = update.message.text
             chat_id = update.effective_chat.id
-            
+
             # 白名单检查
             if not is_allowed_telegram_chat(chat_id):
                 logger.warning(f"拒绝非白名单用户的 Telegram 访问: {chat_id}")
@@ -1104,7 +1247,7 @@ async def start_tg_bot():
         async def handle_callback(update: Update, context):
             query = update.callback_query
             chat_id = update.effective_chat.id
-            
+
             # 白名单检查
             if not is_allowed_telegram_chat(chat_id):
                 logger.warning(f"拒绝非白名单用户的 Telegram 回调访问: {chat_id}")
@@ -1404,7 +1547,11 @@ async def main():
     # 等 Telegram Bot 就绪
     await tg_task
     print("DEBUG: Telegram Bot 完成", flush=True)
-    if state.prepared and state.ib.isConnected() and state.tg_app:
+    broker_ready = bool(
+        state.prepared
+        and (EXECUTION_BROKER == "okx" or state.ib.isConnected())
+    )
+    if broker_ready and state.tg_app:
         try:
             if EXECUTION_BROKER == "okx":
                 mode_name = "OKX 模拟盘"
@@ -1414,15 +1561,23 @@ async def main():
                 mode_name = "IBKR 实盘" if RUNTIME.is_live else "IBKR 模拟盘"
                 access_name = "只读" if RUNTIME.readonly else "可下单"
                 account_name = masked_account(CONFIG.get("account", ""))
+            broker_lines = (
+                f"执行通道：OKX {state.okx.environment.upper()}\n"
+                f"逐仓杠杆：{state.trader.leverage:g}x\n"
+                if EXECUTION_BROKER == "okx"
+                else (
+                    f"API端口：{RUNTIME.port}\n"
+                    f"IB行情请求：{market_data_type_label(MARKET_DATA_TYPE)}\n"
+                )
+            )
             await _send_telegram_with_retry(
                 "🟢 [Midas 已就绪]\n"
                 f"运行模式：{mode_name}（{access_name}）\n"
                 f"执行账户：{account_name}\n"
-                f"API端口：{RUNTIME.port}\n"
+                f"{broker_lines}"
                 f"策略行情：{state.signals.market_data_label}\n"
-                f"IB行情请求：{market_data_type_label(MARKET_DATA_TYPE)}\n"
                 f"交易状态：{state.startup_trading_status}\n"
-                "IB Gateway 已连接，账户数据已同步。\n"
+                f"{'OKX 账户与合约数据已同步。' if EXECUTION_BROKER == 'okx' else 'IB Gateway 已连接，账户数据已同步。'}\n"
                 "Telegram Agent 与交易监控运行正常。",
                 attempts=5,
             )
@@ -1445,9 +1600,13 @@ async def main():
             update_heartbeat()
             if state.trader:
                 state.trader.flush_pending_commissions()
-            
+
             # 自动重连检查
-            if state.prepared and not state.ib.isConnected():
+            if (
+                EXECUTION_BROKER == "ibkr"
+                and state.prepared
+                and not state.ib.isConnected()
+            ):
                 if state.on_ib_disconnected:
                     state.on_ib_disconnected()
                 logger.error("检测到 IB 连接断开，尝试重连...")

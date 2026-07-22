@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent Midas/IB Gateway health probe with transition alerts."""
+"""Independent Midas OKX heartbeat/service probe with transition alerts."""
 
 from __future__ import annotations
 
@@ -127,22 +127,14 @@ def notification_needed(previous: dict, healthy: bool) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--state", type=Path, default=Path("/var/lib/midas-health/state.json"))
-    parser.add_argument("--heartbeat", type=Path, default=Path("/opt/midas/data/heartbeat"))
+    parser.add_argument("--state", type=Path, default=Path("/var/lib/midas-okx-health/state.json"))
+    parser.add_argument("--heartbeat", type=Path, default=Path("/opt/midas-okx/data/heartbeat"))
     parser.add_argument("--heartbeat-max-age", type=float, default=90.0)
     args = parser.parse_args()
 
-    host = os.getenv("IBKR_HOST", "127.0.0.1")
-    port = int(os.getenv("IBKR_PORT", "4002"))
-    client_id = int(os.getenv("IBKR_HEALTH_CLIENT_ID", "98"))
-    mode = os.getenv("TRADING_MODE", "paper").strip().lower()
-    expected_account = os.getenv("EXPECTED_IBKR_ACCOUNT", "").strip().upper()
     checks = {
-        "IB Gateway 服务": check_service("ibgateway.service"),
-        "Midas 服务": check_service("midas.service"),
-        "IB 端口": check_tcp(host, port),
-        "IB API": check_ib_api(host, port, client_id, mode, expected_account),
-        "Midas 心跳": check_heartbeat(args.heartbeat, args.heartbeat_max_age),
+        "Midas OKX 服务": check_service("midas-okx.service"),
+        "Midas OKX 心跳": check_heartbeat(args.heartbeat, args.heartbeat_max_age),
     }
     healthy = all(result[0] for result in checks.values())
     previous = load_state(args.state)
@@ -158,7 +150,7 @@ def main() -> int:
     )
     notification_sent = False
     if needs_notification:
-        prefix = "✅ Midas · 服务恢复" if healthy else "🚨 Midas · 健康检查失败"
+        prefix = "✅ Midas OKX · 服务恢复" if healthy else "🚨 Midas OKX · 健康检查失败"
         try:
             send_telegram(
                 f"<b>{prefix}</b>\n"

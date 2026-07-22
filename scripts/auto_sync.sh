@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-REPO_DIR="${MIDAS_REPO_DIR:-/opt/midas}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="${MIDAS_REPO_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 REMOTE="${MIDAS_GIT_REMOTE:-origin}"
 BRANCH="${MIDAS_GIT_BRANCH:-main}"
-LOCK_FILE="${MIDAS_GIT_LOCK_FILE:-/run/lock/midas-auto-sync.lock}"
+LOCK_DIR="${MIDAS_GIT_LOCK_FILE:-${REPO_DIR}/.git/midas-auto-sync.lock}"
 
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
   echo "自动同步：已有同步任务正在运行，本次跳过。"
   exit 0
 fi
+trap 'rmdir "${LOCK_DIR}" 2>/dev/null || true' EXIT
 
 cd "${REPO_DIR}"
 if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then

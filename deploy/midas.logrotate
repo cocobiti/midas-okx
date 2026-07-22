@@ -1,4 +1,4 @@
-/opt/midas/logs/*.log {
+/opt/midas-okx/logs/*.log {
     daily
     size 10M
     rotate 14
@@ -7,5 +7,5 @@
     compress
     delaycompress
     copytruncate
-    su root root
+    su ubuntu ubuntu
 }

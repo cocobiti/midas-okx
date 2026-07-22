@@ -80,14 +80,14 @@ data:
 
 # ─── 执行 ───
 execution:
-  broker: "ibkr"                   # OKX 当前受服务器地区 51155 限制，暂回 IBKR 模拟盘
+  broker: "okx"
   liquidate_on_shutdown: false  # 服务重启时保留 broker 端保护单，不盲目强平
   max_quote_age_seconds: 15     # 实盘模板会强制校验 IBKR 行情新鲜度
   max_spread_pct: 0.003         # 最大允许点差 0.30%
 
 # ─── OKX 股票永续（当前强制模拟盘） ───
 okx:
-  enabled: false                  # 迁移至合规地区并完成最小合约测试后才能打开
+  enabled: true                   # 本仓库只允许 demo；首次仍需 Telegram 人工启动
   environment: "demo"
   margin_mode: "isolated"       # 仅允许逐仓，避免单笔异常污染整个账户
   settlement_currencies: ["USDC", "USDT"]  # 合约按各自结算币独立计算仓位
@@ -145,7 +145,7 @@ schedule:
   premarket_analysis: "9:00"    # 盘前 bias 分析（保留给展示/兼容）
   dynamic_bias_hours: [9, 11, 13, 15]
   entry_start: "9:35"           # 策略允许新开仓的起始时间
-  intraday_scan: 2              # OKX 模拟盘每 2 分钟扫描；仍只在 NYSE 常规时段开仓
+  intraday_scan: 2              # 每 2 分钟扫描；仍只在 NYSE 常规时段开仓
   force_exit_minutes_before_close: 10  # 正常/提前收盘均提前 10 分钟平仓
   daily_review: "16:30"         # 盘后复盘
   weekly_weights: "sat 12:00"   # 周度权重调整

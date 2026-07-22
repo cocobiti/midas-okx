@@ -1,0 +1,17 @@
+[Unit]
+Description=Midas OKX 独立健康检查
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/midas-okx
+EnvironmentFile=-/opt/midas-okx/.env
+StateDirectory=midas-okx-health
+ExecStart=/opt/midas-okx/venv/bin/python /opt/midas-okx/scripts/healthcheck.py --state /var/lib/midas-okx-health/state.json --heartbeat /opt/midas-okx/data/heartbeat
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
