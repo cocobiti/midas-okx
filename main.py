@@ -813,6 +813,10 @@ async def job_daily_review():
     today = new_york_date()
     pnl = state.trader.reconcile_daily_pnl()
     summary = state.experience.get_pnl_summary(days=1)
+    signal_summary = state.experience.get_signal_summary(
+        today,
+        float(CONFIG.get("signal_thresholds", {}).get("strong_buy", 0.70)),
+    )
     win_rate_str = summary.get("win_rate", "0%").strip('%')
     win_rate = float(win_rate_str) / 100 if win_rate_str else 0.0
     total_trades = summary.get("total_trades", 0)
@@ -829,23 +833,37 @@ async def job_daily_review():
     logger.info(f"盘后复盘: {review[:200]}...")
     
     emoji = "🟩" if pnl > 0 else "🟥"
-    formatted_review = tg_html(review)
-    msg = (
+    top_scores = ", ".join(
+        f"{symbol} {score:.3f}" for symbol, score in signal_summary["top_symbols"]
+    ) or "无"
+    header = (
         f"📝 <b>Midas · 盘后复盘与总结</b>\n"
         f"━━━━━━━━━━━━━━\n"
         f"今日总盈亏：${pnl:+.2f} {emoji}\n"
         f"今日交易笔数：{total_trades} 笔\n"
         f"今日胜率：{win_rate*100:.1f}%\n"
         f"今日交易标的：{symbols_str}\n"
+        f"信号观察数：{signal_summary['observations']} 条\n"
+        f"最高信号分：{signal_summary['max_score']:.3f}\n"
+        f"强信号次数：{signal_summary['strong_count']} 次\n"
+        f"临界信号(阈值下方0.05内)：{signal_summary['near_count']} 次\n"
+        f"最高标的：{html.escape(top_scores)}\n"
         f"━━━━━━━━━━━━━━\n"
-        f"{formatted_review}"
     )
     
     # 推送到 Telegram
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if state.tg_app and chat_id:
         try:
-            await state.tg_app.bot.send_message(chat_id=chat_id, text=msg, parse_mode='HTML')
+            review_chunks = split_telegram_text(review, limit=2800)
+            for index, chunk in enumerate(review_chunks):
+                prefix = header if index == 0 else "📝 <b>盘后复盘（续）</b>\n━━━━━━━━━━━━━━\n"
+                await state.tg_app.bot.send_message(
+                    chat_id=chat_id,
+                    text=prefix + tg_html(chunk),
+                    parse_mode='HTML',
+                    disable_web_page_preview=True,
+                )
         except Exception as e:
             logger.warning(f"盘后复盘推送失败: {e}")
 

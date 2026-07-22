@@ -4,6 +4,7 @@ import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import core.rag as rag_module
 
@@ -63,6 +64,11 @@ class ExperienceCommissionTests(unittest.TestCase):
             self.assertEqual(row, (20.0, 0.70, 19.30))
             self.assertEqual(trade_count, 1)
             self.assertEqual(scene_count, 2)
+            signal_summary = database.get_signal_summary(
+                datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+            )
+            self.assertGreaterEqual(signal_summary["observations"], 1)
+            self.assertEqual(signal_summary["strong_count"], 0)
             summary = database.get_pnl_summary(days=1)
             self.assertEqual(summary["total_trades"], 1)
             self.assertEqual(summary["wins"], 1)

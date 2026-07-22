@@ -228,6 +228,45 @@ class ExperienceDB:
             )
             conn.commit()
 
+    def get_signal_summary(
+        self, trading_date: str, strong_threshold: float = 0.70
+    ) -> dict:
+        """Summarize one New York trading day's scans for threshold calibration."""
+        start_et = datetime.strptime(trading_date, "%Y-%m-%d").replace(
+            tzinfo=ZoneInfo("America/New_York")
+        )
+        start_utc = start_et.astimezone(timezone.utc)
+        end_utc = start_utc + timedelta(days=1)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            row = conn.execute(
+                """SELECT COUNT(*), MAX(score),
+                          SUM(CASE WHEN score >= ? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END)
+                   FROM signal_scenes
+                   WHERE observed_at >= ? AND observed_at < ?""",
+                (
+                    float(strong_threshold),
+                    max(0.0, float(strong_threshold) - 0.05),
+                    float(strong_threshold),
+                    start_utc.isoformat(),
+                    end_utc.isoformat(),
+                ),
+            ).fetchone()
+            top = conn.execute(
+                """SELECT symbol, MAX(score) AS best
+                   FROM signal_scenes
+                   WHERE observed_at >= ? AND observed_at < ?
+                   GROUP BY symbol ORDER BY best DESC LIMIT 5""",
+                (start_utc.isoformat(), end_utc.isoformat()),
+            ).fetchall()
+        return {
+            "observations": int(row[0] or 0),
+            "max_score": round(float(row[1] or 0), 4),
+            "strong_count": int(row[2] or 0),
+            "near_count": int(row[3] or 0),
+            "top_symbols": [(symbol, round(float(score), 4)) for symbol, score in top],
+        }
+
     # ─── 相似场景检索 ───
     def retrieve_similar(
         self, symbol: str, query_text: str, top_k: int = 3
