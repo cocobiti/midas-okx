@@ -387,6 +387,7 @@ class ToolExecutor:
             "max_daily_loss_pct", "max_daily_loss_usd", "stop_loss_pct",
             "take_profit_pct", "max_position_pct", "max_order_notional_usd",
             "max_total_exposure_usd", "max_daily_order_count",
+            "max_entries_per_symbol_per_day", "stop_reentry_cooldown_minutes",
             "max_concurrent_positions",
             ]
             if key in args
@@ -404,6 +405,8 @@ class ToolExecutor:
                     "max_order_notional_usd": "max_order_notional",
                     "max_total_exposure_usd": "max_total_exposure",
                     "max_daily_order_count": "max_daily_orders",
+                    "max_entries_per_symbol_per_day": "max_symbol_entries",
+                    "stop_reentry_cooldown_minutes": "stop_reentry_cooldown_minutes",
                     "max_concurrent_positions": "max_concurrent",
                 }
                 for key, value in applied.items():
@@ -535,6 +538,8 @@ TOOL_DEFINITIONS = [
             "max_order_notional_usd": {"type": "number", "minimum": 0, "maximum": 10000000, "description": "单笔最大名义金额；0 表示不启用固定金额限制"},
             "max_total_exposure_usd": {"type": "number", "minimum": 0, "maximum": 100000000, "description": "总持仓最大名义金额；0 表示不启用固定金额限制"},
             "max_daily_order_count": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "每日最大开仓次数；0 表示不启用次数限制"},
+            "max_entries_per_symbol_per_day": {"type": "integer", "minimum": 0, "maximum": 100, "description": "单只股票每日最大实际开仓次数"},
+            "stop_reentry_cooldown_minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "description": "单只股票止损后的重新入场冷却分钟数"},
             "max_concurrent_positions": {"type": "integer", "minimum": 1, "maximum": 20, "description": "最大同时持仓数，如 3"}
         },
     },

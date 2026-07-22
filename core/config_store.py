@@ -30,6 +30,8 @@ RISK_RULES = {
     "max_order_notional_usd": (0.0, 10_000_000.0, False),
     "max_total_exposure_usd": (0.0, 100_000_000.0, False),
     "max_daily_order_count": (0, 1000, True),
+    "max_entries_per_symbol_per_day": (0, 100, True),
+    "stop_reentry_cooldown_minutes": (0, 1440, True),
     "max_concurrent_positions": (1, 20, True),
 }
 

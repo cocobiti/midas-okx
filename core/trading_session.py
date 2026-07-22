@@ -55,26 +55,40 @@ class TradingSessionStore:
         *,
         daily_start_balance: float,
         daily_order_count: int,
+        symbol_entry_counts: dict | None = None,
+        symbol_cooldown_until: dict | None = None,
     ) -> None:
         self._write({
-            "version": 1,
+            "version": 2,
             "authorized": True,
             "trading_date": trading_date,
             "account_fingerprint": self._account_fingerprint(account),
             "mode": mode,
             "daily_start_balance": max(0.0, float(daily_start_balance)),
             "daily_order_count": max(0, int(daily_order_count)),
+            "symbol_entry_counts": self._clean_counts(symbol_entry_counts),
+            "symbol_cooldown_until": self._clean_cooldowns(symbol_cooldown_until),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "reason": "operator_authorized",
         })
 
-    def update_runtime(self, *, daily_start_balance: float, daily_order_count: int) -> None:
+    def update_runtime(
+        self,
+        *,
+        daily_start_balance: float,
+        daily_order_count: int,
+        symbol_entry_counts: dict | None = None,
+        symbol_cooldown_until: dict | None = None,
+    ) -> None:
         with self._lock:
             value = self.load()
             if not value.get("authorized"):
                 return
             value["daily_start_balance"] = max(0.0, float(daily_start_balance))
             value["daily_order_count"] = max(0, int(daily_order_count))
+            value["version"] = 2
+            value["symbol_entry_counts"] = self._clean_counts(symbol_entry_counts)
+            value["symbol_cooldown_until"] = self._clean_cooldowns(symbol_cooldown_until)
             value["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._write(value)
 
@@ -82,12 +96,39 @@ class TradingSessionStore:
         with self._lock:
             value = self.load()
             value.update({
-                "version": 1,
+                "version": 2,
                 "authorized": False,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "reason": str(reason or "revoked")[:200],
             })
             self._write(value)
+
+    @staticmethod
+    def _clean_counts(value: dict | None) -> dict:
+        if not isinstance(value, dict):
+            return {}
+        return {
+            str(symbol).strip().upper(): max(0, int(count))
+            for symbol, count in value.items()
+            if str(symbol).strip()
+        }
+
+    @staticmethod
+    def _clean_cooldowns(value: dict | None) -> dict:
+        if not isinstance(value, dict):
+            return {}
+        cleaned = {}
+        for symbol, timestamp in value.items():
+            try:
+                parsed = datetime.fromisoformat(str(timestamp))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                cleaned[str(symbol).strip().upper()] = (
+                    parsed.astimezone(timezone.utc).isoformat()
+                )
+            except (TypeError, ValueError):
+                continue
+        return cleaned
 
     def _write(self, value: dict) -> None:
         with self._lock:

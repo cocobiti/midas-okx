@@ -14,7 +14,7 @@ import time
 import asyncio
 import logging
 import threading
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List
 
@@ -49,6 +49,9 @@ class Position:
     entry_commission: float = 0.0
     entry_commission_complete: bool = False
     exit_order_id: int = 0
+    stop_distance: float = 0.0
+    take_profit_distance: float = 0.0
+    entry_counted: bool = False
 
 
 @dataclass
@@ -110,6 +113,12 @@ class DayTrader:
         self.max_total_exposure = float(risk_conf.get("max_total_exposure_usd", 0) or 0)
         self.max_daily_loss_usd = float(risk_conf.get("max_daily_loss_usd", 0) or 0)
         self.max_daily_orders = int(risk_conf.get("max_daily_order_count", 0) or 0)
+        self.max_symbol_entries = int(
+            risk_conf.get("max_entries_per_symbol_per_day", 0) or 0
+        )
+        self.stop_reentry_cooldown_minutes = max(
+            0, int(risk_conf.get("stop_reentry_cooldown_minutes", 0) or 0)
+        )
         self.stop_loss_pct = float(risk_conf.get("stop_loss_pct", 0.005))
         self.take_profit_pct = float(risk_conf.get("take_profit_pct", 0.010))
         execution_conf = config.get("execution", {})
@@ -134,11 +143,14 @@ class DayTrader:
         self.daily_pnl = 0.0
         self.daily_start_balance = 0.0
         self.daily_order_count = 0
+        self.daily_symbol_entries: Dict[str, int] = {}
+        self.symbol_cooldown_until: Dict[str, datetime] = {}
         self._preheated = False
         self._preheat_data_count = 0
         self._order_commissions: Dict[int, float] = {}
         self._seen_commission_exec_ids = set()
         self._pending_exits: Dict[int, PendingExit] = {}
+        self._pending_protection_rechecks = set()
         self.experience = None  # ExperienceDB（外部注入）
 
         # 事件回调注册
@@ -160,6 +172,11 @@ class DayTrader:
                 self.session_state_updater(
                     self.daily_start_balance,
                     self.daily_order_count,
+                    dict(self.daily_symbol_entries),
+                    {
+                        symbol: value.astimezone(timezone.utc).isoformat()
+                        for symbol, value in self.symbol_cooldown_until.items()
+                    },
                 )
             except Exception as exc:
                 self.paused = True
@@ -328,7 +345,9 @@ class DayTrader:
                         pos.state = "ACTIVE"
                         self._pause_for_safety("entry_partial_cancel")
                         logger.critical("入场订单部分成交后取消: %s %s股", symbol, filled)
-                        self._reconcile_protective_quantities(pos)
+                        if self._reconcile_protective_quantities(pos):
+                            self._rebase_protective_orders(pos, pos.entry_price)
+                        self._mark_entry_counted(pos)
                     else:
                         logger.info(f"入场订单 {trade.order.orderId} 被取消 ({symbol})，从活跃持仓移除")
                         del self.open_trades[symbol]
@@ -346,8 +365,9 @@ class DayTrader:
                     logger.info(f"订单 {trade.order.orderId} 状态: {status} ({symbol})")
                     if pos.state == "ACTIVE" and pos.bracket:
                         if trade.order.orderId == pos.bracket.get("stop_id"):
-                            self._halt_for_missing_protection(
+                            self._schedule_protection_recheck(
                                 pos,
+                                trade.order.orderId,
                                 f"止损订单 {trade.order.orderId} 状态异常：{status}",
                             )
                         elif trade.order.orderId == pos.bracket.get("tp_id"):
@@ -379,6 +399,9 @@ class DayTrader:
             pos.current_price = avg_price
             pos.entry_size = int(filled)
             pos.state = "ACTIVE"
+            if not self._rebase_protective_orders(pos, avg_price):
+                return
+            self._mark_entry_counted(pos)
             if self._commission_reports_complete(trade):
                 pos.entry_commission = self._order_commissions.get(order_id, 0.0)
                 pos.entry_commission_complete = True
@@ -496,6 +519,12 @@ class DayTrader:
             exit_label = "SL"
         else:
             exit_label = "手动/风控"
+        if exit_label == "SL" and self.stop_reentry_cooldown_minutes > 0:
+            self.symbol_cooldown_until[pos.symbol] = (
+                datetime.now(timezone.utc)
+                + timedelta(minutes=self.stop_reentry_cooldown_minutes)
+            )
+            self._sync_session_state()
         self.daily_pnl += net_pnl
         self._record_exit(
             pos,
@@ -617,6 +646,21 @@ class DayTrader:
         if self.max_daily_orders and self.daily_order_count >= self.max_daily_orders:
             return f"今日已达最大开仓次数 {self.max_daily_orders}"
 
+        symbol_entries = self.daily_symbol_entries.get(symbol, 0)
+        if self.max_symbol_entries and symbol_entries >= self.max_symbol_entries:
+            return f"{symbol} 今日已达最大开仓次数 {self.max_symbol_entries}"
+        cooldown_until = self.symbol_cooldown_until.get(symbol)
+        if cooldown_until:
+            if cooldown_until.tzinfo is None:
+                cooldown_until = cooldown_until.replace(tzinfo=timezone.utc)
+            remaining = (cooldown_until - datetime.now(timezone.utc)).total_seconds()
+            if remaining > 0:
+                return (
+                    f"{symbol} 止损后冷却中，约 "
+                    f"{max(1, math.ceil(remaining / 60))} 分钟后可再次开仓"
+                )
+            self.symbol_cooldown_until.pop(symbol, None)
+
         # 计算仓位
         balance = self._get_balance()
         if balance <= 0:
@@ -706,7 +750,14 @@ class DayTrader:
         parent_trade = self.ib.placeOrder(contract, parent_order)
 
         # 2. 止损单（关联父订单 parentId）
-        stop_order = StopOrder(exit_action, size, sl_price, account=self.account)
+        # External IEX and IBKR execution prices can briefly diverge.  Start with
+        # a wide emergency stop so it cannot sit on the wrong side of an improved
+        # fill; the parent Filled callback immediately moves it to the intended
+        # risk distance around the actual average fill.
+        bootstrap_sl = round(
+            limit_price * (0.90 if direction == "long" else 1.10), 2
+        )
+        stop_order = StopOrder(exit_action, size, bootstrap_sl, account=self.account)
         stop_order.parentId = parent_order.orderId
         stop_order.transmit = False
 
@@ -723,7 +774,7 @@ class DayTrader:
             symbol=symbol,
             direction=direction,
             entry_price=price,
-            entry_time=datetime.now(),
+            entry_time=datetime.now(timezone.utc),
             entry_size=size,
             stop_loss=sl_price,
             take_profit=tp_price,
@@ -736,11 +787,11 @@ class DayTrader:
             reason=reason,
             current_price=price,
             state="PENDING_ENTRY",
+            stop_distance=sl_dist,
+            take_profit_distance=tp_dist,
         )
         self.open_trades[symbol] = pos
         pos.atr_value = atr
-        self.daily_order_count += 1
-        self._sync_session_state()
 
         result = (
             f"已提交 {direction} {symbol} IOC 入场订单 | "
@@ -816,6 +867,85 @@ class DayTrader:
             self._notify(
                 f"🚨 [部分成交保护异常]\n{pos.symbol}: {exc}\n"
                 "已暂停新开仓，请立即在 IBKR 核对实际持仓及保护单数量。"
+            )
+            return False
+
+    def _mark_entry_counted(self, pos: Position) -> None:
+        """Count actual entries once; rejected IOC attempts do not consume limits."""
+        if pos.entry_counted:
+            return
+        pos.entry_counted = True
+        self.daily_order_count += 1
+        self.daily_symbol_entries[pos.symbol] = (
+            self.daily_symbol_entries.get(pos.symbol, 0) + 1
+        )
+        self._sync_session_state()
+
+    def _rebase_protective_orders(self, pos: Position, actual_entry: float) -> bool:
+        """Move bracket children around the actual fill while preserving risk distance."""
+        if not pos.bracket or actual_entry <= 0:
+            self._halt_for_missing_protection(pos, "实际成交后缺少 bracket 信息")
+            return False
+        sl_distance = pos.stop_distance or abs(actual_entry - pos.stop_loss)
+        tp_distance = pos.take_profit_distance or abs(pos.take_profit - actual_entry)
+        if sl_distance <= 0 or tp_distance <= 0:
+            self._halt_for_missing_protection(pos, "实际成交后保护距离无效")
+            return False
+        if pos.direction == "long":
+            new_sl = round(actual_entry - sl_distance, 2)
+            new_tp = round(actual_entry + tp_distance, 2)
+            valid = new_sl < actual_entry < new_tp
+        else:
+            new_sl = round(actual_entry + sl_distance, 2)
+            new_tp = round(actual_entry - tp_distance, 2)
+            valid = new_tp < actual_entry < new_sl
+        if not valid or min(new_sl, new_tp) <= 0:
+            self._halt_for_missing_protection(pos, "按实际成交价重算出的保护价格无效")
+            return False
+
+        try:
+            trades = {
+                int(t.order.orderId): t
+                for t in self.ib.openTrades()
+                if getattr(t, "order", None)
+            }
+            updates = (
+                (int(pos.bracket.get("stop_id", 0) or 0), "auxPrice", new_sl, "止损"),
+                (int(pos.bracket.get("tp_id", 0) or 0), "lmtPrice", new_tp, "止盈"),
+            )
+            for order_id, attribute, value, label in updates:
+                trade = trades.get(order_id)
+                if not trade:
+                    raise RuntimeError(f"IBKR 活动订单中找不到{label}单 {order_id}")
+                order = trade.order
+                old_value = getattr(order, attribute, None)
+                old_quantity = getattr(order, "totalQuantity", pos.entry_size)
+                setattr(order, attribute, value)
+                order.totalQuantity = pos.entry_size
+                order.transmit = True
+                contract = getattr(trade, "contract", None) or Stock(pos.symbol, "SMART", "USD")
+                try:
+                    updated = self.ib.placeOrder(contract, order)
+                except Exception:
+                    setattr(order, attribute, old_value)
+                    order.totalQuantity = old_quantity
+                    raise
+                status = getattr(getattr(updated, "orderStatus", None), "status", "")
+                if status in {"Cancelled", "Inactive"}:
+                    raise RuntimeError(f"IBKR 拒绝{label}单修改，状态 {status}")
+            pos.stop_loss = new_sl
+            pos.take_profit = new_tp
+            logger.info(
+                "%s 保护单已按实际成交价 %.2f 重定位：SL %.2f / TP %.2f",
+                pos.symbol, actual_entry, new_sl, new_tp,
+            )
+            return True
+        except Exception as exc:
+            self._pause_for_safety("fill_price_protection_failed")
+            logger.critical("%s 实际成交价保护单重定位失败: %s", pos.symbol, exc)
+            self._notify(
+                f"🚨 [成交后保护异常]\n{pos.symbol}: {exc}\n"
+                "已暂停新开仓；请立即在 IBKR 核对止损和止盈价格。"
             )
             return False
 
@@ -1018,6 +1148,41 @@ class DayTrader:
             "已暂停所有新开仓，请立即登录 IBKR 核对持仓和止损。"
         )
 
+    def _schedule_protection_recheck(
+        self, pos: Position, cancelled_order_id: int, reason: str
+    ) -> None:
+        """Defer a cancelled stop check so a normal OCO sibling fill can settle first."""
+        key = (pos.symbol, int(cancelled_order_id))
+        if key in self._pending_protection_rechecks:
+            return
+        self._pending_protection_rechecks.add(key)
+
+        def verify() -> None:
+            self._pending_protection_rechecks.discard(key)
+            current = self.open_trades.get(pos.symbol)
+            if current is not pos or current.state != "ACTIVE":
+                logger.info("%s 止损撤单属于已完成的 OCO 平仓，忽略告警", pos.symbol)
+                return
+            try:
+                active_stop_ids = {
+                    int(t.order.orderId)
+                    for t in self.ib.openTrades()
+                    if getattr(t, "order", None)
+                    and getattr(t, "contract", None)
+                    and t.contract.symbol == pos.symbol
+                    and getattr(t.order, "orderType", "") in {"STP", "STP LMT"}
+                }
+            except Exception as exc:
+                self._halt_for_missing_protection(pos, f"{reason}；复核失败：{exc}")
+                return
+            if not active_stop_ids:
+                self._halt_for_missing_protection(pos, reason)
+
+        try:
+            asyncio.get_running_loop().call_later(1.0, verify)
+        except RuntimeError:
+            verify()
+
     def verify_protective_orders(self) -> bool:
         """Make protection loss visible and halt entries; never invent protection."""
         try:
@@ -1100,7 +1265,7 @@ class DayTrader:
                 "direction": pos.direction,
                 "entry_time": pos.entry_time.isoformat(),
                 "entry_price": pos.entry_price,
-                "exit_time": datetime.now().isoformat(),
+                "exit_time": datetime.now(timezone.utc).isoformat(),
                 "exit_price": exit_price,
                 "pnl": round(pnl, 2),
                 "gross_pnl": round(gross_pnl if gross_pnl is not None else pnl, 2),
@@ -1196,7 +1361,7 @@ class DayTrader:
                     symbol=sym,
                     direction=direction,
                     entry_price=avg_cost,
-                    entry_time=datetime.now(),
+                    entry_time=datetime.now(timezone.utc),
                     entry_size=size,
                     stop_loss=sl,
                     take_profit=tp,

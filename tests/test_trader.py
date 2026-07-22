@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 asyncio.set_event_loop(asyncio.new_event_loop())
@@ -223,7 +223,16 @@ class TraderTests(unittest.TestCase):
         self.trader.notifier = messages.append
         pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
         pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+        pos.stop_distance = 1.0
+        pos.take_profit_distance = 2.0
         self.trader.open_trades["AAPL"] = pos
+        stop_order = SimpleNamespace(
+            orderId=11, orderType="STP", auxPrice=99, totalQuantity=10, transmit=True
+        )
+        target_order = SimpleNamespace(
+            orderId=12, orderType="LMT", lmtPrice=102, totalQuantity=10, transmit=True
+        )
+        self.ib.open_trades = [FakeTrade(stop_order), FakeTrade(target_order)]
         trade = FakeTrade(
             SimpleNamespace(orderId=10),
             status="Filled",
@@ -234,10 +243,60 @@ class TraderTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("开仓已成交", messages[0])
         self.assertIn("100.25", messages[0])
+        self.assertEqual(stop_order.auxPrice, 99.25)
+        self.assertEqual(target_order.lmtPrice, 102.25)
+        self.assertEqual(self.trader.daily_order_count, 1)
 
         # Repeated broker status events must not duplicate the fill notification.
         self.trader._on_order_status(trade)
         self.assertEqual(len(messages), 1)
+        self.assertEqual(self.trader.daily_order_count, 1)
+
+    def test_normal_oco_sibling_cancel_does_not_pause_after_take_profit_fill(self):
+        async def scenario():
+            self.trader.paused = False
+            pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+            pos.bracket = {"parent_id": 10, "stop_id": 11, "tp_id": 12}
+            self.trader.open_trades["AAPL"] = pos
+            cancelled = FakeTrade(
+                SimpleNamespace(orderId=11, orderType="STP"), status="Cancelled"
+            )
+            self.trader._on_order_status(cancelled)
+            filled = FakeTrade(
+                SimpleNamespace(orderId=12, orderType="LMT"),
+                status="Filled", filled=10, avg_fill_price=102,
+            )
+            self.trader._on_order_status(filled)
+            await asyncio.sleep(1.05)
+            self.assertFalse(self.trader.paused)
+
+        asyncio.run(scenario())
+
+    def test_actual_entries_are_counted_once_and_unfilled_attempts_are_not(self):
+        pos = Position("AAPL", "long", 100, datetime.now(), 10, 99, 102)
+        self.trader._mark_entry_counted(pos)
+        self.trader._mark_entry_counted(pos)
+        self.assertEqual(self.trader.daily_order_count, 1)
+        self.assertEqual(self.trader.daily_symbol_entries, {"AAPL": 1})
+
+    def test_symbol_limit_and_stop_cooldown_do_not_block_other_symbols(self):
+        trader = DayTrader(
+            self.ib,
+            "DU123",
+            FakeSignals(),
+            {"risk": {
+                "max_entries_per_symbol_per_day": 3,
+                "stop_reentry_cooldown_minutes": 15,
+            }},
+        )
+        trader.paused = False
+        trader.daily_symbol_entries["AAPL"] = 3
+        self.assertIn("最大开仓次数", trader.execute_signal("AAPL", "long"))
+        trader.symbol_cooldown_until["MSFT"] = datetime.now(timezone.utc) + timedelta(minutes=15)
+        self.assertIn("冷却中", trader.execute_signal("MSFT", "long"))
+        # A different symbol passes the new churn controls and reaches the existing
+        # balance guard instead of being blocked by AAPL/MSFT state.
+        self.assertNotIn("冷却", trader.execute_signal("NVDA", "long"))
 
     def test_actual_entry_and_exit_commissions_reduce_net_pnl_once(self):
         pos = Position(

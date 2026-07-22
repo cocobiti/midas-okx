@@ -10,8 +10,9 @@ RAG 经验库 v2
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict
+from zoneinfo import ZoneInfo
 
 try:
     import chromadb
@@ -85,12 +86,74 @@ class ExperienceDB:
                     win_rate REAL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS signal_scenes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_trade_id INTEGER UNIQUE,
+                    observed_at TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    score REAL,
+                    layers TEXT,
+                    action_result TEXT,
+                    executed INTEGER NOT NULL DEFAULT 0,
+                    scene_vector TEXT
+                )
+            """)
+            # Older versions wrote signal previews into the completed-trades table.
+            # Move them once so win-rate/PnL/RAG statistics only contain real exits.
+            incomplete = conn.execute(
+                """SELECT id, symbol, entry_time, reason, scene_vector
+                   FROM trades WHERE pnl IS NULL"""
+            ).fetchall()
+            for row_id, symbol, observed_at, reason, scene in incomplete:
+                conn.execute(
+                    """INSERT OR IGNORE INTO signal_scenes
+                       (source_trade_id, observed_at, symbol, score, layers,
+                        action_result, executed, scene_vector)
+                       VALUES (?, ?, ?, NULL, NULL, ?, 0, ?)""",
+                    (
+                        row_id,
+                        self._utc_timestamp(observed_at),
+                        str(symbol or "UNKNOWN").upper(),
+                        reason or "历史信号场景迁移",
+                        scene or reason or "",
+                    ),
+                )
+            if incomplete:
+                conn.execute("DELETE FROM trades WHERE pnl IS NULL")
+
+            # Server-local naive timestamps used Asia/Shanghai before UTC was enforced.
+            for row_id, entry_time, exit_time in conn.execute(
+                "SELECT id, entry_time, exit_time FROM trades"
+            ).fetchall():
+                conn.execute(
+                    "UPDATE trades SET entry_time=?, exit_time=? WHERE id=?",
+                    (
+                        self._utc_timestamp(entry_time),
+                        self._utc_timestamp(exit_time),
+                        row_id,
+                    ),
+                )
             conn.commit()
 
+    @staticmethod
+    def _utc_timestamp(value) -> str:
+        if not value:
+            return datetime.now(timezone.utc).isoformat()
+        try:
+            parsed = datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return datetime.now(timezone.utc).isoformat()
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        return parsed.astimezone(timezone.utc).isoformat()
+
     def record_trade(self, trade: dict):
-        """记录一笔交易"""
+        """记录一笔已平仓交易；信号预览必须写入 signal_scenes。"""
+        if trade.get("pnl") is None or not trade.get("exit_time"):
+            raise ValueError("record_trade 仅接受已平仓交易，请使用 record_signal_scene")
         with closing(sqlite3.connect(self.db_path)) as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """INSERT INTO trades 
                 (symbol, direction, entry_time, entry_price, exit_time, exit_price,
                  gross_pnl, commission, pnl, pnl_pct, reason, scene_vector)
@@ -98,9 +161,9 @@ class ExperienceDB:
                 (
                     trade.get("symbol"),
                     trade.get("direction"),
-                    trade.get("entry_time", datetime.now().isoformat()),
+                    self._utc_timestamp(trade.get("entry_time")),
                     trade.get("entry_price"),
-                    trade.get("exit_time"),
+                    self._utc_timestamp(trade.get("exit_time")),
                     trade.get("exit_price"),
                     trade.get("gross_pnl", trade.get("pnl")),
                     trade.get("commission", 0),
@@ -110,6 +173,7 @@ class ExperienceDB:
                     trade.get("scene_vector"),
                 ),
             )
+            trade_id = int(cursor.lastrowid)
             conn.commit()
 
         # 向量化存储
@@ -117,12 +181,42 @@ class ExperienceDB:
         if scene and self.chroma_collection:
             try:
                 self.chroma_collection.add(
-                    ids=[str(trade.get("id", datetime.now().timestamp()))],
+                    ids=[f"trade-{trade_id}"],
                     documents=[json.dumps(trade, ensure_ascii=False)],
-                    metadatas=[{"symbol": trade.get("symbol", ""), "pnl": trade.get("pnl", 0)}],
+                    metadatas=[{
+                        "symbol": trade.get("symbol", ""),
+                        "pnl": float(trade.get("pnl")),
+                    }],
                 )
             except Exception:
                 pass
+
+    def record_signal_scene(self, scene: dict) -> None:
+        """Record a market observation separately from completed trade outcomes."""
+        symbol = str(scene.get("symbol") or "").strip().upper()
+        if not symbol:
+            raise ValueError("signal scene 缺少 symbol")
+        layers = scene.get("layers", {})
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                """INSERT INTO signal_scenes
+                   (observed_at, symbol, score, layers, action_result, executed, scene_vector)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    self._utc_timestamp(scene.get("observed_at")),
+                    symbol,
+                    float(scene.get("score", 0) or 0),
+                    json.dumps(layers, ensure_ascii=False, sort_keys=True),
+                    str(scene.get("action_result", ""))[:1000],
+                    1 if scene.get("executed") else 0,
+                    str(scene.get("scene_vector", "")),
+                ),
+            )
+            # Detailed 5-minute observations are useful for threshold calibration,
+            # but retaining more than 90 days only bloats the operational database.
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+            conn.execute("DELETE FROM signal_scenes WHERE observed_at < ?", (cutoff,))
+            conn.commit()
 
     def record_daily_pnl(self, date_str: str, pnl: float, total_trades: int, win_rate: float):
         """记录当天的总盈亏，供周报月报使用"""
@@ -159,6 +253,8 @@ class ExperienceDB:
             for i, doc in enumerate(results["documents"][0]):
                 try:
                     record = json.loads(doc)
+                    if record.get("pnl") is None or not record.get("exit_time"):
+                        continue
                     distance = results.get("distances", [[0]] * top_k)[0][i]
                     record["similarity"] = round(1 - distance, 4) if distance else 0
                     records.append(record)
@@ -194,7 +290,7 @@ class ExperienceDB:
     # ─── 统计查询 ───
     def get_pnl_summary(self, days: int = 1) -> dict:
         """获取 PnL 汇总"""
-        since = (datetime.now() - timedelta(days=days)).isoformat()
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 "SELECT * FROM trades WHERE exit_time >= ? AND pnl IS NOT NULL", (since,)
@@ -220,7 +316,9 @@ class ExperienceDB:
     def get_strategy_weights_stats(self) -> dict:
         """获取各层策略的统计表现，返回权重调整建议"""
         with closing(sqlite3.connect(self.db_path)) as conn:
-            rows = conn.execute("SELECT reason, pnl FROM trades").fetchall()
+            rows = conn.execute(
+                "SELECT reason, pnl FROM trades WHERE pnl IS NOT NULL"
+            ).fetchall()
 
         layer_pnl = {
             "trend": [],

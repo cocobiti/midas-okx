@@ -48,6 +48,8 @@ risk:
   max_daily_loss_pct: 0.0025
   max_daily_loss_usd: 100
   max_daily_order_count: 5
+  max_entries_per_symbol_per_day: 3
+  stop_reentry_cooldown_minutes: 15
   max_concurrent_positions: 3
   stop_loss_pct: 0.005
   take_profit_pct: 0.010

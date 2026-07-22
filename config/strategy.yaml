@@ -49,6 +49,9 @@ risk:
   max_position_pct: 0.01        # 单笔最大名义仓位占账户净值 1%（不是止损风险）
   max_daily_loss_pct: 0.03      # 日内最大亏损 3%
   max_concurrent_positions: 3   # 最多同时持仓 3 笔
+  max_daily_order_count: 8      # 只统计实际成交的开仓，未成交 IOC 不占额度
+  max_entries_per_symbol_per_day: 3  # 单只股票每天最多实际开仓 3 次
+  stop_reentry_cooldown_minutes: 15  # 止损后仅冷却该股票，不影响其他标的
   stop_loss_pct: 0.005          # 止损 -0.5%
   take_profit_pct: 0.010        # 止盈 +1.0%
 

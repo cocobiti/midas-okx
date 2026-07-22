@@ -11,6 +11,7 @@ from main import (
     market_data_type_label,
     new_york_date,
     should_attach_trade_controls,
+    split_telegram_text,
     tg_html,
     trading_pause_reason_label,
 )
@@ -53,6 +54,13 @@ class MainTests(unittest.TestCase):
             "重连",
             trading_pause_reason_label("reconnect_restore_failed:no balance"),
         )
+
+    def test_long_telegram_messages_are_split_without_data_loss(self):
+        value = ("一段分析内容\n" * 900).strip()
+        chunks = split_telegram_text(value, limit=500)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 500 for chunk in chunks))
+        self.assertEqual("".join(chunks).replace("\n", ""), value.replace("\n", ""))
 
 
 if __name__ == "__main__":

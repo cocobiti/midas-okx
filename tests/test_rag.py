@@ -22,6 +22,12 @@ class ExperienceCommissionTests(unittest.TestCase):
                         scene_vector TEXT
                     )"""
                 )
+                conn.execute(
+                    """INSERT INTO trades
+                       (symbol, direction, entry_time, entry_price, reason, scene_vector)
+                       VALUES ('MSFT', 'long', ?, 0, '历史信号场景', 'MSFT score=0.71')""",
+                    (datetime.now().isoformat(),),
+                )
                 conn.commit()
 
             original = rag_module.HAS_CHROMA
@@ -41,18 +47,22 @@ class ExperienceCommissionTests(unittest.TestCase):
                 "pnl": 19.30,
                 "pnl_pct": 1.93,
             })
-            database.record_trade({
+            database.record_signal_scene({
                 "symbol": "MSFT",
-                "direction": "long",
-                "entry_price": 500,
-                "reason": "尚未平仓的信号场景",
+                "score": 0.69,
+                "layers": {"trend": 0.8},
+                "action_result": "未达到自动开仓阈值",
             })
 
             with closing(sqlite3.connect(db_path)) as conn:
                 row = conn.execute(
                     "SELECT gross_pnl, commission, pnl FROM trades"
                 ).fetchone()
+                trade_count = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+                scene_count = conn.execute("SELECT COUNT(*) FROM signal_scenes").fetchone()[0]
             self.assertEqual(row, (20.0, 0.70, 19.30))
+            self.assertEqual(trade_count, 1)
+            self.assertEqual(scene_count, 2)
             summary = database.get_pnl_summary(days=1)
             self.assertEqual(summary["total_trades"], 1)
             self.assertEqual(summary["wins"], 1)

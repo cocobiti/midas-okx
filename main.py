@@ -21,6 +21,8 @@ import signal
 import asyncio
 import html
 import logging
+from logging.handlers import RotatingFileHandler
+import math
 import re
 import time
 from datetime import datetime, time as dtime, timezone
@@ -55,7 +57,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("logs/midas.log"),
+        RotatingFileHandler(
+            "logs/midas.log", maxBytes=10 * 1024 * 1024, backupCount=7, encoding="utf-8"
+        ),
         logging.StreamHandler(),
     ],
 )
@@ -63,6 +67,8 @@ logger = logging.getLogger("midas")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("ib_insync").setLevel(logging.WARNING)
+logging.getLogger("eventkit").setLevel(logging.WARNING)
 
 # ─── 配置 ───
 CONFIG_PATH = os.getenv("MIDAS_CONFIG", "config/strategy.yaml")
@@ -129,6 +135,11 @@ def grant_trading_authorization() -> None:
         RUNTIME.mode,
         daily_start_balance=state.trader.daily_start_balance,
         daily_order_count=state.trader.daily_order_count,
+        symbol_entry_counts=state.trader.daily_symbol_entries,
+        symbol_cooldown_until={
+            symbol: value.astimezone(timezone.utc).isoformat()
+            for symbol, value in state.trader.symbol_cooldown_until.items()
+        },
     )
 
 
@@ -136,11 +147,41 @@ def revoke_trading_authorization(reason: str) -> None:
     TRADING_SESSION.revoke(reason)
 
 
-def update_trading_session(daily_start_balance: float, daily_order_count: int) -> None:
+def update_trading_session(
+    daily_start_balance: float,
+    daily_order_count: int,
+    symbol_entry_counts: dict,
+    symbol_cooldown_until: dict,
+) -> None:
     TRADING_SESSION.update_runtime(
         daily_start_balance=daily_start_balance,
         daily_order_count=daily_order_count,
+        symbol_entry_counts=symbol_entry_counts,
+        symbol_cooldown_until=symbol_cooldown_until,
     )
+
+
+def split_telegram_text(text: str, limit: int = 3200) -> list[str]:
+    """Split long Telegram text at paragraph/line boundaries without losing content."""
+    value = str(text or "")
+    if len(value) <= limit:
+        return [value]
+    chunks = []
+    remaining = value
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        cut = remaining.rfind("\n\n", 0, limit + 1)
+        if cut < limit // 3:
+            cut = remaining.rfind("\n", 0, limit + 1)
+        if cut < limit // 3:
+            cut = remaining.rfind(" ", 0, limit + 1)
+        if cut < limit // 3:
+            cut = limit
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    return [chunk for chunk in chunks if chunk]
 
 
 async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
@@ -148,27 +189,34 @@ async def _send_telegram_with_retry(message: str, attempts: int = 3) -> None:
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     if not state.tg_app or not chat_id:
         return
-    for attempt in range(1, attempts + 1):
-        try:
-            reply_markup = (
-                trade_control_markup()
-                if state.trader and should_attach_trade_controls(message)
-                else None
-            )
-            await state.tg_app.bot.send_message(
-                chat_id=chat_id,
-                text=format_push_card(message),
-                parse_mode="HTML",
-                reply_markup=reply_markup,
-                disable_web_page_preview=True,
-            )
-            logger.info("Telegram 通知发送成功")
-            return
-        except Exception as exc:
-            logger.warning("Telegram 消息发送失败（%s/%s）: %s", attempt, attempts, exc)
-            if attempt == attempts:
-                raise
-            await asyncio.sleep(2 ** (attempt - 1))
+    chunks = split_telegram_text(message)
+    for index, chunk in enumerate(chunks):
+        for attempt in range(1, attempts + 1):
+            try:
+                reply_markup = (
+                    trade_control_markup()
+                    if index == len(chunks) - 1
+                    and state.trader
+                    and should_attach_trade_controls(message)
+                    else None
+                )
+                await state.tg_app.bot.send_message(
+                    chat_id=chat_id,
+                    text=format_push_card(chunk),
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                break
+            except Exception as exc:
+                logger.warning(
+                    "Telegram 消息分段 %s/%s 发送失败（%s/%s）: %s",
+                    index + 1, len(chunks), attempt, attempts, exc,
+                )
+                if attempt == attempts:
+                    raise
+                await asyncio.sleep(2 ** (attempt - 1))
+    logger.info("Telegram 通知发送成功（%s 段）", len(chunks))
 
 
 def tg_notify(message: str):
@@ -244,6 +292,7 @@ PAUSE_REASON_LABELS = {
     "exit_order_failed": "平仓订单失败",
     "execution_quote_unavailable": "执行报价不可用",
     "partial_fill_protection_failed": "部分成交后的保护单校验失败",
+    "fill_price_protection_failed": "实际成交价保护单重定位失败",
     "protective_order_missing": "持仓缺少有效保护单",
     "protective_orders_unreadable": "无法读取 IBKR 保护单",
     "restored_position_unprotected": "恢复的持仓缺少止损保护",
@@ -336,7 +385,7 @@ def trading_control_card(action_result: str = "") -> str:
         f"最近状态：{html.escape(reason)}\n"
         f"市场状态：{market_state}\n"
         f"美东时间：<code>{html.escape(et_time)}</code>\n"
-        f"当前持仓：{positions} / {CONFIG.get('risk', CONFIG).get('max_positions', 0)}\n"
+        f"当前持仓：{positions} / {CONFIG.get('risk', CONFIG).get('max_concurrent_positions', 0)}\n"
         f"今日开仓：{daily_orders} 笔"
         f"{result_line}"
         "━━━━━━━━━━━━━━\n"
@@ -546,6 +595,24 @@ async def init_core():
         state.trader.daily_order_count = (
             int(saved_session.get("daily_order_count", 0) or 0) if same_day else 0
         )
+        state.trader.daily_symbol_entries = (
+            {
+                str(symbol).upper(): max(0, int(count))
+                for symbol, count in saved_session.get("symbol_entry_counts", {}).items()
+            }
+            if same_day else {}
+        )
+        state.trader.symbol_cooldown_until = {}
+        if same_day:
+            for symbol, value in saved_session.get("symbol_cooldown_until", {}).items():
+                try:
+                    parsed = datetime.fromisoformat(str(value))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    if parsed > datetime.now(timezone.utc):
+                        state.trader.symbol_cooldown_until[str(symbol).upper()] = parsed
+                except (TypeError, ValueError):
+                    logger.warning("忽略损坏的 %s 冷却时间: %r", symbol, value)
         restored, restore_message = state.trader.enable_trading()
         if restored:
             grant_trading_authorization()
@@ -612,7 +679,12 @@ async def _fetch_and_score(symbols: list):
                 if parsed:
                     for sym, val in parsed.items():
                         try:
-                            bias_map.setdefault(sym, []).append(float(val))
+                            symbol = str(sym).strip().upper()
+                            number = float(val)
+                            if symbol in news_summaries and math.isfinite(number):
+                                bias_map.setdefault(symbol, []).append(
+                                    min(1.0, max(0.0, number))
+                                )
                         except (ValueError, TypeError):
                             pass
                 else:
@@ -621,10 +693,16 @@ async def _fetch_and_score(symbols: list):
         if bias_map:
             avg_map = {}
             for sym, vals in bias_map.items():
+                if not vals:
+                    continue
                 avg = sum(vals) / len(vals)
                 state.signals.set_news_bias(sym, avg)
                 avg_map[sym] = round(avg, 2)
             logger.info(f"动态 bias 已更新(双模型平均): {avg_map}")
+        else:
+            for sym in news_summaries:
+                state.signals.set_news_bias(sym, 0.5)
+            logger.warning("动态 bias 没有可用数值，新闻层已回退为中性")
     except Exception as e:
         logger.warning(f"动态分析失败: {e}")
 
@@ -676,24 +754,33 @@ async def job_intraday_scan():
         result = state.signals.evaluate(sym)
         score = result.get("score", 0)
 
-        if score >= 0.70:
+        action_result = "未达到自动开仓阈值"
+        executed = False
+        if result.get("strong_buy", False):
             # 强信号 → 通知 + 自动开仓
-            msg = state.trader.execute_signal(sym, "long", f"信号分数 {score:.2f}")
-            logger.info(f"强买入信号: {msg}")
+            action_result = state.trader.execute_signal(
+                sym, "long", f"信号分数 {score:.2f} layers={result.get('layers', {})}"
+            )
+            executed = action_result.startswith("已提交")
+            logger.info(f"强买入信号: {action_result}")
+        elif result.get("buy_signal", score >= float(
+            CONFIG.get("signal_thresholds", {}).get("light_buy", 0.50)
+        )):
+            logger.info(f"弱信号 {sym}: {score:.3f}")
 
-            # RAG 辅助：记录场景向量，供后续检索
-            scene_text = f"{sym} score={score:.3f} layers={result.get('layers', {})}"
-            state.experience.record_trade({
+        scene_text = f"{sym} score={score:.3f} layers={result.get('layers', {})}"
+        try:
+            state.experience.record_signal_scene({
+                "observed_at": datetime.now(timezone.utc).isoformat(),
                 "symbol": sym,
-                "direction": "long",
-                "entry_time": state.signals.et_now().isoformat(),
-                "entry_price": 0,
-                "reason": scene_text,
+                "score": score,
+                "layers": result.get("layers", {}),
+                "action_result": action_result,
+                "executed": executed,
                 "scene_vector": scene_text,
             })
-
-        elif score >= 0.50:
-            logger.info(f"弱信号 {sym}: {score:.3f}")
+        except Exception as exc:
+            logger.warning("记录 %s 信号场景失败: %s", sym, exc)
 
     # 移动止损更新
     state.trader.update_trailing_stops()
@@ -886,12 +973,14 @@ async def start_tg_bot():
                 typing_task.cancel()
                 await asyncio.gather(typing_task, return_exceptions=True)
 
-            formatted = tg_html(reply)
-            try:
-                await update.message.reply_text(formatted, parse_mode='HTML')
-            except Exception as e:
-                logger.warning(f"HTML parse error: {e}")
-                await update.message.reply_text(reply, parse_mode=None)
+            chunks = split_telegram_text(reply)
+            for chunk in chunks:
+                formatted = tg_html(chunk)
+                try:
+                    await update.message.reply_text(formatted, parse_mode='HTML')
+                except Exception as e:
+                    logger.warning(f"HTML parse error: {e}")
+                    await update.message.reply_text(chunk, parse_mode=None)
 
         async def show_trade_panel(update: Update, action_result: str = "", *, edit: bool = False):
             text = trading_control_card(action_result)
@@ -925,10 +1014,17 @@ async def start_tg_bot():
             # 白名单检查
             if not is_allowed_telegram_chat(chat_id):
                 logger.warning(f"拒绝非白名单用户的 Telegram 回调访问: {chat_id}")
-                await query.answer("无权操作", show_alert=True)
+                try:
+                    await query.answer("无权操作", show_alert=True)
+                except Exception as exc:
+                    logger.info("Telegram 过期回调已忽略: %s", exc)
                 return
 
-            await query.answer()
+            try:
+                await query.answer()
+            except Exception as exc:
+                logger.info("Telegram 过期回调已忽略: %s", exc)
+                return
             logger.info(f"收到 Telegram 按钮点击: {query.data}")
             if query.data == "start_trade":
                 if not state.trader:
@@ -969,6 +1065,10 @@ async def start_tg_bot():
         app.add_handler(CommandHandler("status", handle_trade_command))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
         app.add_handler(CallbackQueryHandler(handle_callback))
+        async def handle_telegram_error(update, context):
+            logger.warning("Telegram 更新处理异常: %s", context.error)
+
+        app.add_error_handler(handle_telegram_error)
         await app.initialize()
         await app.start()
         await app.updater.start_polling()
@@ -1269,6 +1369,8 @@ async def main():
                 state.trader.daily_pnl = 0.0
                 state.trader.daily_start_balance = 0.0
                 state.trader.daily_order_count = 0
+                state.trader.daily_symbol_entries = {}
+                state.trader.symbol_cooldown_until = {}
                 persistent_authorization = TRADING_SESSION.authorized_intent(
                     CONFIG["account"], RUNTIME.mode
                 )

@@ -21,11 +21,18 @@ class TradingSessionStoreTests(unittest.TestCase):
             "paper",
             daily_start_balance=100000,
             daily_order_count=2,
+            symbol_entry_counts={"aapl": 2},
+            symbol_cooldown_until={"aapl": "2026-07-20T15:00:00+00:00"},
         )
         restored = self.store.authorized_for("2026-07-20", "DU123", "paper")
         self.assertIsNotNone(restored)
         self.assertEqual(restored["daily_start_balance"], 100000.0)
         self.assertEqual(restored["daily_order_count"], 2)
+        self.assertEqual(restored["symbol_entry_counts"], {"AAPL": 2})
+        self.assertEqual(
+            restored["symbol_cooldown_until"]["AAPL"],
+            "2026-07-20T15:00:00+00:00",
+        )
         self.assertNotIn("DU123", self.path.read_text(encoding="utf-8"))
 
     def test_date_account_and_mode_must_all_match(self):

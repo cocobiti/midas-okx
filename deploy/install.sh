@@ -48,6 +48,8 @@ for unit in \
   install -m 644 "${TARGET_DIR}/deploy/${unit}" "/etc/systemd/system/${unit}"
 done
 
+install -m 644 "${TARGET_DIR}/deploy/midas.logrotate" /etc/logrotate.d/midas
+
 if [[ -x /opt/ibc/gatewaystart_v2.sh ]]; then
   install -m 644 "${TARGET_DIR}/deploy/xvfb.service" /etc/systemd/system/xvfb.service
   install -m 644 "${TARGET_DIR}/deploy/ibgateway.service" /etc/systemd/system/ibgateway.service

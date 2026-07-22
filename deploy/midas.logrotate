@@ -1,0 +1,11 @@
+/opt/midas/logs/*.log {
+    daily
+    size 10M
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su root root
+}
